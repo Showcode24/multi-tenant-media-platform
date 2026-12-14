@@ -9,6 +9,7 @@ use App\Models\Package;
 use App\Models\Reseller;
 use App\Models\Subscriber;
 use App\Models\UserGroup;
+use App\Support\ConsoleActor;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Hash;
@@ -164,6 +165,18 @@ class SubscriberController extends Controller
         $subscriber->groupName = UserGroup::find($subscriber->group_id)?->name;
 
         return response()->json(['item' => $subscriber, 'generated_password' => $rawPassword], 201);
+    }
+
+    /**
+     * The apiResource route GET /api/users/{id} had no method (it answered 500). Added: scoped to the caller
+     * (a reseller sees only their own subscribers, otherwise 404) and never returns a stored password.
+     */
+    public function show(Request $request, $id)
+    {
+        $subscriber = Subscriber::visibleTo(ConsoleActor::fromRequest($request))->findOrFail($id);
+        $subscriber->makeHidden(['password', 'raw_password']);
+
+        return response()->json(['item' => $subscriber]);
     }
 
     public function renew(Request $request, $id)

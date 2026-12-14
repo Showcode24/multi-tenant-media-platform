@@ -107,3 +107,5 @@ Route::prefix('api')->middleware('web')->group(function () {
         });
     });
 });
+
+require __DIR__.'/api_v1.php';

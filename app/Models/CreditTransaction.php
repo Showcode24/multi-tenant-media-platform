@@ -2,10 +2,13 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\BelongsToReseller;
 use Illuminate\Database\Eloquent\Model;
 
 class CreditTransaction extends Model
 {
+    use BelongsToReseller;
+
     protected $guarded = [];
 
     protected $appends = [
