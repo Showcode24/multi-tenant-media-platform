@@ -46,6 +46,8 @@ return [
         'default_username' => env('XTREAM_DEFAULT_USERNAME'),
         'default_password' => env('XTREAM_DEFAULT_PASSWORD'),
         'hls_host' => env('XTREAM_HLS_HOST'),
+        // Direct 302 to the provider exposes its credentials to the player. Off unless explicitly enabled.
+        'allow_redirect' => (bool) env('XTREAM_ALLOW_REDIRECT', false),
     ],
 
 ];

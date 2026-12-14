@@ -73,6 +73,7 @@ class XtreamCodeTest extends TestCase
 
     public function test_timeshift_redirect(): void
     {
+        config(['services.xtream.allow_redirect' => true]); // this test checks the opt-in redirect
         $subscriber = Subscriber::create([
             'name' => 'Catchup User',
             'username' => 'catchupuser',
@@ -89,6 +90,7 @@ class XtreamCodeTest extends TestCase
 
     public function test_movie_redirect(): void
     {
+        config(['services.xtream.allow_redirect' => true]); // this test checks the opt-in redirect
         $subscriber = Subscriber::create([
             'name' => 'Movie User',
             'username' => 'movieuser',

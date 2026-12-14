@@ -344,8 +344,16 @@ class XtreamCodeController extends Controller
 
     /**
      * Xtream Codes Player API Endpoint (/player_api.php)
+     * Every response passes a final guard that removes provider credentials.
      */
     public function playerApi(Request $request)
+    {
+        $action = (string) $request->query('action', $request->input('action', ''));
+
+        return $this->withoutProviderSecrets($this->handlePlayerApi($request), $action);
+    }
+
+    protected function handlePlayerApi(Request $request)
     {
         try {
             $app = app();
@@ -480,6 +488,7 @@ class XtreamCodeController extends Controller
                         ];
                     })->values()->all();
                 } else {
+                    $streams = $this->withoutProviderDirectSource($streams);
                     foreach ($streams as &$st) {
                         $st['tv_archive'] = 1;
                         $st['tv_archive_duration'] = 7;
@@ -523,7 +532,7 @@ class XtreamCodeController extends Controller
 
                 $raw = $this->fetchUpstreamRaw('get_vod_streams', $params, 1800);
                 if ($raw !== null) {
-                    return response($raw, 200, ['Content-Type' => 'application/json']);
+                    return $this->providerCatalogResponse($raw);
                 }
 
                 $query = ContentItem::where('content_type', 'movie')->where('status', 'active');
@@ -555,7 +564,7 @@ class XtreamCodeController extends Controller
                 $vodId = $request->query('vod_id', $request->input('vod_id'));
                 $info = $this->fetchUpstream('get_vod_info', ['vod_id' => $vodId], 7200);
 
-                return response()->json($info ?: []);
+                return response()->json($this->withoutProviderDirectSource($info ?: []));
             }
 
             // Action 7: Series Categories
@@ -585,7 +594,7 @@ class XtreamCodeController extends Controller
 
                 $raw = $this->fetchUpstreamRaw('get_series', $params, 1800);
                 if ($raw !== null) {
-                    return response($raw, 200, ['Content-Type' => 'application/json']);
+                    return $this->providerCatalogResponse($raw);
                 }
 
                 $query = ContentItem::where('content_type', 'series')->where('status', 'active');
@@ -617,7 +626,7 @@ class XtreamCodeController extends Controller
                 $seriesId = $request->query('series_id', $request->input('series_id'));
                 $info = $this->fetchUpstream('get_series_info', ['series_id' => $seriesId], 7200);
 
-                return response()->json($info ?: []);
+                return response()->json($this->withoutProviderDirectSource($info ?: []));
             }
 
             // Action 10: EPG
@@ -648,16 +657,16 @@ class XtreamCodeController extends Controller
                 return response()->json($table ?: ['epg_listings' => []]);
             }
 
-            // Generic proxy for any other Xtream Codes action
-            if (str_starts_with($action, 'get_')) {
+            // Generic passthrough: only explicitly allowed Xtream actions may reach the provider.
+            if (in_array($action, self::XTREAM_ALLOWED_ACTIONS, true)) {
                 $allParams = $request->except(['username', 'password', 'action']);
                 $res = $this->fetchUpstream($action, $allParams, 1800);
-                if ($res !== null) {
-                    return response()->json($res);
-                }
+
+                return response()->json($res !== null ? $this->withoutProviderDirectSource($res) : []);
             }
 
-            return response()->json([]);
+            // Unknown action: refused without contacting the provider.
+            return response()->json(['error' => 'Unsupported action'], 400);
         } catch (\Throwable $e) {
             Log::error('playerApi error: '.$e->getMessage(), ['trace' => $e->getTraceAsString()]);
 
@@ -669,6 +678,154 @@ class XtreamCodeController extends Controller
                 ],
             ], 200);
         }
+    }
+
+    /**
+     * Xtream player_api actions this server supports. All are handled explicitly above;
+     * anything else is refused without contacting the provider.
+     */
+    private const XTREAM_ALLOWED_ACTIONS = [
+        'get_live_categories', 'get_live_streams',
+        'get_vod_categories', 'get_vod_streams', 'get_vod_info',
+        'get_series_categories', 'get_series', 'get_series_info',
+        'get_short_epg', 'get_simple_data_table',
+    ];
+
+    private function providerRedirectDisabled()
+    {
+        return response("Direct provider redirect is disabled.\n", 403, [
+            'Content-Type' => 'text/plain; charset=utf-8',
+            'Cache-Control' => 'no-store',
+        ]);
+    }
+
+    /**
+     * Raw provider catalog JSON -> JSON response without provider direct_source values.
+     */
+    private function providerCatalogResponse(string $raw)
+    {
+        $decoded = json_decode($raw, true);
+        if (is_array($decoded)) {
+            return response()->json($this->withoutProviderDirectSource($decoded));
+        }
+
+        // Not JSON: returned as before; withoutProviderSecrets() still guards it.
+        return response($raw, 200, ['Content-Type' => 'application/json']);
+    }
+
+    /**
+     * Blank every "direct_source" in provider data (it can carry the provider's own stream URL).
+     * Nothing else is touched.
+     */
+    private function withoutProviderDirectSource($data)
+    {
+        if (! is_array($data)) {
+            return $data;
+        }
+        foreach ($data as $key => $value) {
+            if ($key === 'direct_source') {
+                $data[$key] = '';
+            } elseif (is_array($value)) {
+                $data[$key] = $this->withoutProviderDirectSource($value);
+            }
+        }
+
+        return $data;
+    }
+
+    /**
+     * Final guard for player_api: blank any value that carries the provider's credentials.
+     * Logs only the action and how many values were blanked.
+     */
+    private function withoutProviderSecrets($response, string $action)
+    {
+        try {
+            $config = $this->getUpstreamConfig();
+            $redacted = 0;
+
+            if ($response instanceof \Illuminate\Http\JsonResponse) {
+                $clean = $this->redactProviderSecrets($response->getData(true), $config, $redacted);
+                if ($redacted > 0) {
+                    $response->setData($clean);
+                }
+            } elseif ($response instanceof \Symfony\Component\HttpFoundation\Response) {
+                $content = $response->getContent();
+                if (is_string($content) && $this->containsProviderSecret($content, $config)) {
+                    $redacted = 1;
+                    $response = response()->json(['error' => 'Response withheld'], 502);
+                }
+            }
+
+            if ($redacted > 0) {
+                Log::warning('player_api.provider_secret_redacted', ['action' => $action, 'values' => $redacted]);
+            }
+        } catch (\Throwable $e) {
+            return response()->json(['error' => 'Response withheld'], 502);
+        }
+
+        return $response;
+    }
+
+    private function redactProviderSecrets($data, array $config, int &$redacted)
+    {
+        if (is_array($data)) {
+            foreach ($data as $key => $value) {
+                $data[$key] = $this->redactProviderSecrets($value, $config, $redacted);
+            }
+
+            return $data;
+        }
+        if (is_string($data) && $this->containsProviderSecret($data, $config)) {
+            $redacted++;
+
+            return '';
+        }
+
+        return $data;
+    }
+
+    /**
+     * True when $value carries the provider username/password: as the whole value, inside an Xtream
+     * path (/user/pass/) or query string (username=/password=), or (for passwords of 6+ characters) anywhere.
+     * Provider URLs WITHOUT credentials (e.g. artwork on the provider host) are left alone.
+     */
+    private function containsProviderSecret(string $value, array $config): bool
+    {
+        $user = (string) ($config['username'] ?? '');
+        $pass = (string) ($config['password'] ?? '');
+        if ($value === '' || ($user === '' && $pass === '')) {
+            return false;
+        }
+        if (($user !== '' && $value === $user) || ($pass !== '' && $value === $pass)) {
+            return true;
+        }
+
+        foreach (array_unique([$pass, rawurlencode($pass), urlencode($pass)]) as $p) {
+            if ($p === '') {
+                continue;
+            }
+            if (strlen($pass) >= 6 && str_contains($value, $p)) {
+                return true;
+            }
+            if (str_contains($value, '/'.$p.'/') || preg_match('#[?&]password='.preg_quote($p, '#').'(&|$)#i', $value)) {
+                return true;
+            }
+        }
+
+        $host = (string) parse_url((string) ($config['host'] ?? ''), PHP_URL_HOST);
+        foreach (array_unique([$user, rawurlencode($user), urlencode($user)]) as $u) {
+            if ($u === '') {
+                continue;
+            }
+            if (preg_match('#[?&]username='.preg_quote($u, '#').'(&|$)#i', $value)) {
+                return true;
+            }
+            if ($host !== '' && str_contains($value, $host) && str_contains($value, '/'.$u.'/')) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -1490,6 +1647,9 @@ class XtreamCodeController extends Controller
         }
 
         if ($request->query('redirect') === '1') {
+            if (! config('services.xtream.allow_redirect')) {
+                return $this->providerRedirectDisabled();
+            }
             return redirect()->away($targetUrl, 302, ['Access-Control-Allow-Origin' => '*']);
         }
 
@@ -1521,6 +1681,9 @@ class XtreamCodeController extends Controller
         }
 
         if ($request->query('redirect') === '1') {
+            if (! config('services.xtream.allow_redirect')) {
+                return $this->providerRedirectDisabled();
+            }
             return redirect()->away($targetUrl, 302, [
                 'Access-Control-Allow-Origin' => '*',
                 'Access-Control-Allow-Headers' => 'Range, Origin, Content-Type, Accept',
@@ -1554,6 +1717,9 @@ class XtreamCodeController extends Controller
         }
 
         if ($request->query('redirect') === '1') {
+            if (! config('services.xtream.allow_redirect')) {
+                return $this->providerRedirectDisabled();
+            }
             return redirect()->away($targetUrl, 302, [
                 'Access-Control-Allow-Origin' => '*',
                 'Access-Control-Allow-Headers' => 'Range, Origin, Content-Type, Accept',
@@ -1581,6 +1747,9 @@ class XtreamCodeController extends Controller
         $targetUrl = "{$config['host']}/timeshift/{$config['username']}/{$config['password']}/{$duration}/{$start}/{$stream_id}.{$cleanExt}";
 
         if ($request->query('redirect') === '1') {
+            if (! config('services.xtream.allow_redirect')) {
+                return $this->providerRedirectDisabled();
+            }
             return redirect()->away($targetUrl, 302, [
                 'Access-Control-Allow-Origin' => '*',
                 'Access-Control-Allow-Headers' => 'Range, Origin, Content-Type, Accept',
@@ -1619,6 +1788,9 @@ class XtreamCodeController extends Controller
         ]);
 
         if ($request->query('redirect') === '1') {
+            if (! config('services.xtream.allow_redirect')) {
+                return $this->providerRedirectDisabled();
+            }
             return redirect()->away($targetUrl, 302, [
                 'Access-Control-Allow-Origin' => '*',
                 'Access-Control-Allow-Headers' => 'Range, Origin, Content-Type, Accept',
