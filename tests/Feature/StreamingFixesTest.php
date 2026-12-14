@@ -45,7 +45,7 @@ class StreamingFixesTest extends TestCase
                 return $e;
             }, $entries);
         }
-        $file = storage_path('framework/cache/xtream_get_vod_streams_phpunit_'.$name.'.json');
+        $file = storage_path('framework/cache/xtream_'.$this->scope().'_get_vod_streams_phpunit_'.$name.'.json');
         file_put_contents($file, json_encode($entries));
         $this->catalogFiles[] = $file;
     }
@@ -54,7 +54,7 @@ class StreamingFixesTest extends TestCase
     private function noUpstreamInfo(string ...$ids): void
     {
         foreach ($ids as $id) {
-            Cache::put('xtream_get_vod_info_'.md5(serialize(['vod_id' => $id])), [], 600);
+            Cache::put('xtream_'.$this->scope().'_get_vod_info_'.md5(serialize(['vod_id' => $id])), [], 600);
         }
     }
 
@@ -92,7 +92,7 @@ class StreamingFixesTest extends TestCase
 
         // Falls back to what the player requested, and does not cache that guess.
         $this->assertSame('mp4', $this->invokePrivate('getVodExtension', '9800003', 'mp4'));
-        $this->assertNull(Cache::get('vod_ext_v2_9800003'));
+        $this->assertNull(Cache::get('vod_ext_v2_'.$this->scope().'_9800003'));
     }
 
     public function test_stale_extension_cached_by_old_matcher_is_ignored(): void
@@ -104,7 +104,7 @@ class StreamingFixesTest extends TestCase
         $this->noUpstreamInfo('918308');
 
         $this->assertSame('mp4', $this->invokePrivate('getVodExtension', '918308', 'mp4'));
-        $this->assertSame('mp4', Cache::get('vod_ext_v2_918308'));
+        $this->assertSame('mp4', Cache::get('vod_ext_v2_'.$this->scope().'_918308'));
     }
 
     private function subscriber(int $maxConnections): Subscriber
@@ -151,5 +151,11 @@ class StreamingFixesTest extends TestCase
         $this->assertNull(Cache::get($live['key']));
 
         $this->assertNull($this->invokePrivate('registerStreamSlot', null, 'live'));
+    }
+
+    /** Catalogue cache scope of the provider configured for this test (keys are provider-scoped). */
+    private function scope(): string
+    {
+        return (new XtreamCodeController)->catalogueCacheScope();
     }
 }

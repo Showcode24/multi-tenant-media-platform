@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Http\Controllers\XtreamCodeController;
 use App\Models\Subscriber;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
@@ -58,12 +59,12 @@ class ProviderExposureTest extends TestCase
 
     private function upstream(string $action, array $params, $data): void
     {
-        Cache::put('xtream_'.$action.'_'.md5(serialize($params)), $data, 600);
+        Cache::put('xtream_'.$this->scope().'_'.$action.'_'.md5(serialize($params)), $data, 600);
     }
 
     private function upstreamRaw(string $action, array $params, array $data): void
     {
-        $file = storage_path('framework/cache/xtream_'.$action.'_'.md5(serialize($params)).'.json');
+        $file = storage_path('framework/cache/xtream_'.$this->scope().'_'.$action.'_'.md5(serialize($params)).'.json');
         file_put_contents($file, json_encode($data));
         $this->files[] = $file;
     }
@@ -89,7 +90,7 @@ class ProviderExposureTest extends TestCase
 
     private function redirectUrls(): array
     {
-        Cache::put('xtream_get_vod_info_'.md5(serialize(['vod_id' => '4440001'])), [], 600);
+        Cache::put('xtream_'.$this->scope().'_get_vod_info_'.md5(serialize(['vod_id' => '4440001'])), [], 600);
 
         return [
             'live' => '/live/secuser/secpass/101.ts?redirect=1',
@@ -229,8 +230,14 @@ class ProviderExposureTest extends TestCase
             $r = $this->api('&action='.$action);
             $this->assertSame(400, $r->getStatusCode(), "$action should be refused");
             $this->assertSame(['error' => 'Unsupported action'], $r->json());
-            $this->assertFalse(Cache::has('xtream_'.$action.'_'.md5(serialize([]))), "$action must not be looked up");
+            $this->assertFalse(Cache::has('xtream_'.$this->scope().'_'.$action.'_'.md5(serialize([]))), "$action must not be looked up");
         }
         $this->assertFalse($this->providerWasContacted(), 'provider must not be contacted for unknown actions');
+    }
+
+    /** Catalogue cache scope of the provider configured for this test (keys are provider-scoped). */
+    private function scope(): string
+    {
+        return (new XtreamCodeController)->catalogueCacheScope();
     }
 }

@@ -73,25 +73,24 @@ class XtreamUpstreamConfigTest extends TestCase
         $this->assertSame('http://127.0.0.1:9', $this->upstream()['host']);
     }
 
-    public function test_partial_environment_is_ignored_and_stream_source_is_used(): void
+    public function test_partial_environment_is_ignored_and_stream_sources_are_never_used(): void
     {
+        // Stream Sources are informational since the provider-lines work (the old lookup named a column that
+        // does not exist and silently failed on MySQL). A partial environment falls through to XTREAM_DEFAULT_*.
         $this->addStreamSource();
 
         foreach ([['http://127.0.0.1:9', null, null], ['http://127.0.0.1:9', 'envuser', ''], [null, 'envuser', 'envpass'], ['  ', 'envuser', 'envpass']] as $partial) {
             $this->setEnvConfig(...$partial);
-            $this->assertSame(
-                ['host' => 'http://source.test:8080', 'username' => 'srcuser', 'password' => 'srcpass'],
-                $this->upstream()
-            );
+            $this->assertSame(['host' => '', 'username' => '', 'password' => ''], $this->upstream());
         }
     }
 
-    public function test_without_environment_the_stream_source_is_used(): void
+    public function test_without_environment_an_active_stream_source_is_not_used(): void
     {
         $this->setEnvConfig(null, null, null);
         $this->addStreamSource();
 
-        $this->assertSame(['host' => 'http://source.test:8080', 'username' => 'srcuser', 'password' => 'srcpass'], $this->upstream());
+        $this->assertSame(['host' => '', 'username' => '', 'password' => ''], $this->upstream());
     }
 
     public function test_without_environment_or_stream_source_the_env_fallback_is_used(): void
@@ -123,7 +122,7 @@ class XtreamUpstreamConfigTest extends TestCase
             'name' => 'Env User', 'username' => 'envsub', 'password' => Hash::make('subpass'),
             'raw_password' => 'subpass', 'status' => 'active', 'expires_at' => now()->addDays(30),
         ]);
-        Cache::put('xtream_get_vod_info_'.md5(serialize(['vod_id' => '4440001'])), [], 600); // no provider lookup
+        Cache::put('xtream_'.(new XtreamCodeController)->catalogueCacheScope().'_get_vod_info_'.md5(serialize(['vod_id' => '4440001'])), [], 600); // no provider lookup
 
         $response = $this->get('/movie/envsub/subpass/4440001.mkv?redirect=1');
 

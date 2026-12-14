@@ -21,6 +21,9 @@ use Illuminate\Http\Request;
 
 class DashboardController extends Controller
 {
+    /** Activity entity types that describe provider infrastructure (never shown to resellers). */
+    private const INFRASTRUCTURE_ENTITIES = ['server', 'source', 'provider_line'];
+
     public function health()
     {
         return response()->json([
@@ -173,9 +176,10 @@ class DashboardController extends Controller
             $totalServers = Server::count();
             $activeSources = StreamSource::where('status', 'active')->count();
             $resellers = collect();
-            $content = ContentItem::orderBy('created_at', 'desc')->get();
-            $servers = Server::orderBy('created_at', 'desc')->get();
-            $sources = StreamSource::orderBy('created_at', 'desc')->get();
+            // Resellers never receive provider infrastructure or upstream URLs (they can carry credentials).
+            $content = ContentItem::orderBy('created_at', 'desc')->get()->makeHidden(['stream_url', 'streamUrl', 'source']);
+            $servers = collect();
+            $sources = collect();
             $categories = ContentCategory::orderBy('created_at', 'desc')->get();
             $epg = EpgSchedule::orderBy('starts_at', 'asc')->get();
             $integrations = collect();
@@ -206,7 +210,11 @@ class DashboardController extends Controller
             $supportRequests = SupportRequest::orderBy('created_at', 'desc')->limit(10)->get();
         }
 
-        $activity = ActivityLog::orderBy('created_at', 'desc')->limit(50)->get();
+        $activityQuery = ActivityLog::orderBy('created_at', 'desc');
+        if ($resellerId) {
+            $activityQuery->where(fn ($q) => $q->whereNull('entity_type')->orWhereNotIn('entity_type', self::INFRASTRUCTURE_ENTITIES));
+        }
+        $activity = $activityQuery->limit(50)->get();
 
         // Simplify activity trend for now
         $activityTrend = [];
@@ -245,6 +253,10 @@ class DashboardController extends Controller
     public function activity(Request $request)
     {
         $query = ActivityLog::query();
+        if ($request->session()->get('reseller_id')) {
+            // Provider infrastructure events are for master operators only.
+            $query->where(fn ($q) => $q->whereNull('entity_type')->orWhereNotIn('entity_type', self::INFRASTRUCTURE_ENTITIES));
+        }
 
         $scope = in_array($request->scope, ['user', 'reseller', 'stream', 'all']) ? $request->scope : 'all';
         if ($scope === 'user') {

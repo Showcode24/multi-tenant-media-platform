@@ -6,7 +6,6 @@ use App\Models\ContentCategory;
 use App\Models\ContentItem;
 use App\Models\EpgSchedule;
 use App\Models\Reseller;
-use App\Models\StreamSource;
 use App\Models\Subscriber;
 use App\Models\UserGroup;
 use Illuminate\Database\DatabaseServiceProvider;
@@ -141,53 +140,14 @@ class XtreamCodeController extends Controller
             ];
         }
 
-        // 2. Active Stream Source, else 3. fallback from XTREAM_DEFAULT_* in .env (empty if unset).
+        // 2. Fallback from XTREAM_DEFAULT_* in .env (empty if unset).
+        // Stream Sources are no longer read here: the old query named a column that does not exist
+        // (it failed on MySQL and was silently skipped). Provider accounts now live in provider_lines.
         $host = (string) config('services.xtream.default_host', '');
         $user = (string) config('services.xtream.default_username', '');
         $pass = (string) config('services.xtream.default_password', '');
-
-        try {
-            $source = StreamSource::where('status', 'active')
-                ->where(function ($q) {
-                    $q->where('url', 'like', 'http://%')
-                        ->orWhere('url', 'like', 'https://%');
-                })
-                ->where('url', 'not like', '%xtremetelevisiontv.com%')
-                ->where(function ($q) {
-                    $q->where('url', 'like', '%username=%')
-                        ->orWhereNotNull('username');
-                })
-                ->orderBy('id', 'desc')
-                ->first();
-
-            if ($source && ! empty($source->url)) {
-                $rawUrl = trim($source->url);
-                $parsed = parse_url($rawUrl);
-                if (! empty($parsed['host'])) {
-                    $scheme = $parsed['scheme'] ?? 'http';
-                    $port = ! empty($parsed['port']) ? ':'.$parsed['port'] : '';
-                    $host = "{$scheme}://{$parsed['host']}{$port}";
-                }
-
-                if (! empty($parsed['query'])) {
-                    parse_str($parsed['query'], $queryParams);
-                    if (! empty($queryParams['username'])) {
-                        $user = $queryParams['username'];
-                    }
-                    if (! empty($queryParams['password'])) {
-                        $pass = $queryParams['password'];
-                    }
-                }
-
-                if (! empty($source->username)) {
-                    $user = $source->username;
-                }
-                if (! empty($source->password)) {
-                    $pass = $source->password;
-                }
-            }
-        } catch (\Throwable $e) {
-            // Use defaults if DB lookup fails
+        if ($host !== '' && ! preg_match('#^https?://#i', $host)) {
+            $host = 'http://'.$host;
         }
 
         return [
@@ -198,12 +158,62 @@ class XtreamCodeController extends Controller
     }
 
     /**
+     * The provider whose catalogue (categories, IDs, info) is served to apps.
+     */
+    protected function catalogueConfig(): array
+    {
+        return $this->getUpstreamConfig();
+    }
+
+    /** Cache scope of the provider whose catalogue is currently served. */
+    public function catalogueCacheScope(): string
+    {
+        return self::providerCacheScope($this->catalogueConfig());
+    }
+
+    /**
+     * Short non-reversible scope for cache keys and file names: hash of provider host + username.
+     */
+    public static function providerCacheScope(array $config): string
+    {
+        $host = strtolower(rtrim((string) ($config['host'] ?? ''), '/'));
+
+        return substr(hash('sha256', $host."\n".(string) ($config['username'] ?? '')), 0, 12);
+    }
+
+    /**
+     * Local content items are published under this offset so their IDs can never be confused with
+     * provider stream IDs (fix for the ID collision, audit B-06). Below 2^31 for 32-bit app clients.
+     */
+    public const LOCAL_ID_OFFSET = 1900000000;
+
+    public static function localPublicId(int $contentItemId): int
+    {
+        return self::LOCAL_ID_OFFSET + $contentItemId;
+    }
+
+    /** The local ContentItem for a published local ID, or null for anything else (provider IDs). */
+    protected function localItemForPublicId($streamId): ?ContentItem
+    {
+        $id = trim((string) $streamId);
+        if (! ctype_digit($id) || (int) $id <= self::LOCAL_ID_OFFSET) {
+            return null;
+        }
+
+        return ContentItem::find((int) $id - self::LOCAL_ID_OFFSET);
+    }
+
+    /**
      * Fetch and cache JSON from upstream Xtream provider.
      */
-    private function fetchUpstream(string $action, array $params = [], int $cacheSeconds = 1800)
+    private function fetchUpstream(string $action, array $params = [], int $cacheSeconds = 1800, ?array $config = null)
     {
-        $config = $this->getUpstreamConfig();
-        $cacheKey = 'xtream_'.$action.'_'.md5(serialize($params));
+        $config ??= $this->catalogueConfig();
+        if (($config['host'] ?? '') === '') {
+            return null;
+        }
+        // Scoped to the provider account: a catalogue fetched from provider A is never served as provider B's.
+        $cacheKey = 'xtream_'.self::providerCacheScope($config).'_'.$action.'_'.md5(serialize($params));
 
         return Cache::remember($cacheKey, $cacheSeconds, function () use ($config, $action, $params) {
             $queryParams = array_merge([
@@ -238,10 +248,13 @@ class XtreamCodeController extends Controller
     /**
      * Fetch raw JSON string from upstream Xtream provider without memory-heavy decoding.
      */
-    private function fetchUpstreamRaw(string $action, array $params = [], int $cacheSeconds = 1800): ?string
+    private function fetchUpstreamRaw(string $action, array $params = [], int $cacheSeconds = 1800, ?array $config = null): ?string
     {
-        $config = $this->getUpstreamConfig();
-        $cacheFile = storage_path('framework/cache/xtream_'.$action.'_'.md5(serialize($params)).'.json');
+        $config ??= $this->catalogueConfig();
+        if (($config['host'] ?? '') === '') {
+            return null;
+        }
+        $cacheFile = storage_path('framework/cache/xtream_'.self::providerCacheScope($config).'_'.$action.'_'.md5(serialize($params)).'.json');
 
         if (file_exists($cacheFile) && (time() - filemtime($cacheFile)) < $cacheSeconds) {
             $content = file_get_contents($cacheFile);
@@ -481,14 +494,14 @@ class XtreamCodeController extends Controller
                             'num' => $idx + 1,
                             'name' => $item->name,
                             'stream_type' => 'live',
-                            'stream_id' => $item->id,
+                            'stream_id' => self::localPublicId((int) $item->id),
                             'stream_icon' => $item->logo_url ?: "{$scheme}://{$host}/build/assets/logo-B_Ap3gNk.png",
                             'epg_channel_id' => $item->name,
                             'added' => (string) strtotime($item->created_at),
                             'category_id' => (string) ($item->category ?: '1'),
                             'custom_sid' => '',
                             'tv_archive' => 1,
-                            'direct_source' => (! empty($item->stream_url) ? $item->stream_url : $item->source) ?? '',
+                            'direct_source' => '', // never publish a local item's upstream URL (it may carry credentials)
                             'tv_archive_duration' => 7,
                         ];
                     })->values()->all();
@@ -550,14 +563,14 @@ class XtreamCodeController extends Controller
                         'num' => $idx + 1,
                         'name' => $item->name,
                         'stream_type' => 'movie',
-                        'stream_id' => $item->id,
+                        'stream_id' => self::localPublicId((int) $item->id),
                         'stream_icon' => $item->logo_url ?? '',
                         'rating' => '5.0',
                         'added' => (string) strtotime($item->created_at),
                         'category_id' => (string) ($item->category ?: '1'),
                         'container_extension' => 'mp4',
                         'custom_sid' => '',
-                        'direct_source' => (! empty($item->stream_url) ? $item->stream_url : $item->source) ?? '',
+                        'direct_source' => '', // never publish a local item's upstream URL (it may carry credentials)
                     ];
                 })->values()->all();
 
@@ -611,7 +624,7 @@ class XtreamCodeController extends Controller
                     return [
                         'num' => $idx + 1,
                         'name' => $item->name,
-                        'series_id' => $item->id,
+                        'series_id' => self::localPublicId((int) $item->id),
                         'cover' => '',
                         'plot' => '',
                         'cast' => '',
@@ -884,9 +897,10 @@ class XtreamCodeController extends Controller
                         continue;
                     }
                     $categoryName = $item->category ?: 'General';
-                    $streamUrl = "{$baseUrl}/live/{$username}/{$password}/{$item->id}.{$ext}";
+                    $publicId = self::localPublicId((int) $item->id);
+                    $streamUrl = "{$baseUrl}/live/{$username}/{$password}/{$publicId}.{$ext}";
 
-                    $m3u .= "#EXTINF:-1 tvg-id=\"{$item->id}\" tvg-name=\"{$item->name}\" group-title=\"{$categoryName}\" catchup=\"default\" catchup-days=\"7\",{$item->name}\n";
+                    $m3u .= "#EXTINF:-1 tvg-id=\"{$publicId}\" tvg-name=\"{$item->name}\" group-title=\"{$categoryName}\" catchup=\"default\" catchup-days=\"7\",{$item->name}\n";
                     $m3u .= "{$streamUrl}\n";
                 }
             } else {
@@ -946,48 +960,37 @@ class XtreamCodeController extends Controller
     /**
      * Resolve the exact upstream container extension for a VOD stream ID.
      */
-    protected function getVodExtension($streamId, $requestedExt = 'mp4'): string
+    protected function getVodExtension($streamId, $requestedExt = 'mp4', ?array $config = null): string
     {
+        // $streamId is a PROVIDER stream ID of $config's provider. Local content items are never looked up
+        // here (they have their own published ID range, see LOCAL_ID_OFFSET).
         $streamId = trim((string) $streamId);
         $requested = $this->normalizeExtension($requestedExt) ?? 'mp4';
-
-        $item = ContentItem::find($streamId);
-        if ($item) {
-            $url = $item->stream_url ?: $item->source;
-            if (! empty($url)) {
-                $path = parse_url($url, PHP_URL_PATH);
-                if ($path) {
-                    $ext = pathinfo($path, PATHINFO_EXTENSION);
-                    if (! empty($ext)) {
-                        return strtolower($ext);
-                    }
-                }
-            }
-        }
+        $config ??= $this->catalogueConfig();
 
         if ($streamId === '') {
             return $requested;
         }
 
-        $cached = $this->normalizeExtension(Cache::get(self::VOD_EXT_CACHE_PREFIX.$streamId));
+        $cached = $this->normalizeExtension(Cache::get($this->vodExtensionCacheKey($streamId, $config)));
         if ($cached) {
             return $cached;
         }
 
-        // Exact-ID lookup in the cached provider catalog (never a prefix / neighbouring-entry match).
-        $ext = $this->findVodExtensionInCatalogCache($streamId);
+        // Exact-ID lookup in this provider's cached catalog (never a prefix / neighbouring-entry match).
+        $ext = $this->findVodExtensionInCatalogCache($streamId, $config);
         if ($ext) {
-            $this->rememberVodExtension($streamId, $ext);
+            $this->rememberVodExtension($streamId, $ext, $config);
 
             return $ext;
         }
 
         // Fast upstream lookup using get_vod_info
         try {
-            $info = $this->fetchUpstream('get_vod_info', ['vod_id' => $streamId], 86400 * 7);
+            $info = $this->fetchUpstream('get_vod_info', ['vod_id' => $streamId], 86400 * 7, $config);
             $ext = $this->normalizeExtension($info['movie_data']['container_extension'] ?? $info['info']['container_extension'] ?? null);
             if ($ext) {
-                $this->rememberVodExtension($streamId, $ext);
+                $this->rememberVodExtension($streamId, $ext, $config);
 
                 return $ext;
             }
@@ -1006,24 +1009,30 @@ class XtreamCodeController extends Controller
         return preg_match('/^[a-z0-9]{1,5}$/', $ext) ? $ext : null;
     }
 
-    private function rememberVodExtension(string $streamId, string $ext): void
+    private function vodExtensionCacheKey(string $streamId, ?array $config): string
     {
-        Cache::put(self::VOD_EXT_CACHE_PREFIX.$streamId, $ext, self::VOD_EXT_CACHE_SECONDS);
+        return self::VOD_EXT_CACHE_PREFIX.self::providerCacheScope($config ?? $this->catalogueConfig()).'_'.$streamId;
     }
 
-    private function forgetVodExtension(string $streamId): void
+    private function rememberVodExtension(string $streamId, string $ext, ?array $config = null): void
     {
-        Cache::forget(self::VOD_EXT_CACHE_PREFIX.$streamId);
+        Cache::put($this->vodExtensionCacheKey($streamId, $config), $ext, self::VOD_EXT_CACHE_SECONDS);
+    }
+
+    private function forgetVodExtension(string $streamId, ?array $config = null): void
+    {
+        Cache::forget($this->vodExtensionCacheKey($streamId, $config));
     }
 
     /**
-     * Find the container_extension of exactly this stream_id in the cached get_vod_streams files.
+     * Find the container_extension of exactly this stream_id in the provider's cached get_vod_streams files.
      * Only the JSON object that owns the matching "stream_id" is read, so a similar ID (prefix)
      * or a neighbouring movie can never supply the extension.
      */
-    private function findVodExtensionInCatalogCache(string $streamId): ?string
+    private function findVodExtensionInCatalogCache(string $streamId, ?array $config = null): ?string
     {
-        $files = glob(storage_path('framework/cache/xtream_get_vod_streams_*.json')) ?: [];
+        $scope = self::providerCacheScope($config ?? $this->catalogueConfig());
+        $files = glob(storage_path('framework/cache/xtream_'.$scope.'_get_vod_streams_*.json')) ?: [];
         $idPattern = '/"stream_id"\s*:\s*"?'.preg_quote($streamId, '/').'"?\s*[,}]/';
 
         foreach ($files as $file) {
@@ -2117,16 +2126,97 @@ class XtreamCodeController extends Controller
     {
         $path = $request->path();
         $path = preg_replace('#^public/#', '', $path);
-        $hlsHost = rtrim((string) config('services.xtream.hls_host', ''), '/');
-        if ($hlsHost === '') {
+
+        // Only a plain relative segment path: no traversal, no scheme, no host switching (never an open proxy).
+        if (! preg_match('#^hls/[A-Za-z0-9._~\-/=%+]+$#', $path) || str_contains($path, '..') || str_contains($path, '//')) {
+            return response("Invalid HLS path\n", 400);
+        }
+
+        // Segments carry no credentials, so they are served only to a client that opened an authenticated
+        // live stream recently (grant keyed by IP + User-Agent), and the account is re-checked every time.
+        $grant = $this->hlsGrant($request);
+        $subscriber = $grant ? $this->subscriberFromHlsGrant($grant) : null;
+        if (! $subscriber) {
+            return response("HLS access requires an authenticated live stream.\n", 403);
+        }
+
+        $origin = (string) ($grant['origin'] ?? '');
+        if ($origin === '') {
+            $origin = rtrim((string) config('services.xtream.hls_host', ''), '/');
+            if ($origin !== '' && ! preg_match('#^https?://#i', $origin)) {
+                $origin = 'http://'.$origin;
+            }
+        }
+        if ($origin === '') {
             return response('HLS source is not configured.', 503);
         }
-        if (! preg_match('#^https?://#i', $hlsHost)) {
-            $hlsHost = 'http://'.$hlsHost;
-        }
-        $targetUrl = "{$hlsHost}/{$path}";
+        $this->putHlsGrant($request, $grant); // sliding window while the segments keep coming
 
-        return $this->proxyStream($targetUrl, 'video/mp2t', $request, null, 'live');
+        return $this->proxyStream("{$origin}/{$path}", 'video/mp2t', $request, null, 'live', $subscriber, 1, 'hls');
+    }
+
+    private const HLS_GRANT_SECONDS = 900;
+
+    private function hlsGrantKey(Request $request): string
+    {
+        return 'hls_grant_'.$this->clientFingerprint($request);
+    }
+
+    private function hlsGrant(Request $request): ?array
+    {
+        try {
+            $grant = Cache::get($this->hlsGrantKey($request));
+        } catch (\Throwable $e) {
+            return null;
+        }
+
+        return is_array($grant) && isset($grant['owner']) ? $grant : null;
+    }
+
+    private function putHlsGrant(Request $request, array $grant): void
+    {
+        try {
+            Cache::put($this->hlsGrantKey($request), $grant, self::HLS_GRANT_SECONDS);
+        } catch (\Throwable $e) {
+        }
+    }
+
+    /** Record that this client opened an authenticated live stream (origin: provider base, server-side only). */
+    private function grantHls(Request $request, $subscriber, ?string $origin = null, ?int $lineId = null): void
+    {
+        $owner = $this->streamOwnerKey($subscriber);
+        if ($owner === 'anon') {
+            return;
+        }
+        $this->putHlsGrant($request, ['owner' => $owner, 'id' => (int) $subscriber->id, 'origin' => $origin, 'line' => $lineId]);
+    }
+
+    /** The grant's account, still active and not expired, or null. */
+    private function subscriberFromHlsGrant(array $grant)
+    {
+        $id = (int) ($grant['id'] ?? 0);
+        if ($id <= 0) {
+            return null;
+        }
+        if (str_starts_with((string) $grant['owner'], 's_')) {
+            $sub = Subscriber::find($id);
+            if (! $sub || ($sub->status && in_array(strtolower($sub->status), ['paused', 'disabled', 'suspended', 'expired'], true))
+                || ($sub->expires_at && strtotime($sub->expires_at) < time())) {
+                return null;
+            }
+
+            return $sub;
+        }
+        $reseller = Reseller::find($id);
+        if (! $reseller || in_array(strtolower((string) $reseller->status), ['suspended', 'disabled', 'inactive'], true)) {
+            return null;
+        }
+        $dummy = new Subscriber;
+        $dummy->id = $reseller->id;
+        $dummy->name = $reseller->name;
+        $dummy->status = 'active';
+
+        return $dummy;
     }
 
     /**
@@ -2140,7 +2230,7 @@ class XtreamCodeController extends Controller
             return response("Unauthorized stream access\n", 403);
         }
 
-        $item = ContentItem::find($stream_id);
+        $item = $this->localItemForPublicId($stream_id); // provider IDs never resolve to local items
         $itemUrl = $item ? (! empty($item->stream_url) ? $item->stream_url : $item->source) : null;
         if ($itemUrl && (str_starts_with($itemUrl, 'http://') || str_starts_with($itemUrl, 'https://'))) {
             $targetUrl = $itemUrl;
@@ -2158,6 +2248,7 @@ class XtreamCodeController extends Controller
         }
 
         $contentType = (strtolower($ext) === 'm3u8') ? 'application/x-mpegURL' : 'video/mp2t';
+        $this->grantHls($request, $subscriber);
 
         return $this->proxyStream($targetUrl, $contentType, $request, (string) $stream_id, 'live', $subscriber, 1, 'live');
     }
@@ -2173,7 +2264,7 @@ class XtreamCodeController extends Controller
             return response("Unauthorized stream access\n", 403);
         }
 
-        $item = ContentItem::find($stream_id);
+        $item = $this->localItemForPublicId($stream_id); // provider IDs never resolve to local items
         $itemUrl = $item ? (! empty($item->stream_url) ? $item->stream_url : $item->source) : null;
         if ($itemUrl && (str_starts_with($itemUrl, 'http://') || str_starts_with($itemUrl, 'https://'))) {
             $targetUrl = $itemUrl;
@@ -2210,7 +2301,7 @@ class XtreamCodeController extends Controller
             return response("Unauthorized stream access\n", 403);
         }
 
-        $item = ContentItem::find($stream_id);
+        $item = $this->localItemForPublicId($stream_id); // provider IDs never resolve to local items
         $itemUrl = $item ? (! empty($item->stream_url) ? $item->stream_url : $item->source) : null;
         if ($itemUrl && (str_starts_with($itemUrl, 'http://') || str_starts_with($itemUrl, 'https://'))) {
             $targetUrl = $itemUrl;
