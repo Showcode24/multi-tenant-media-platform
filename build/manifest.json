@@ -1,0 +1,18 @@
+{
+  "resources/js/logo.png": {
+    "file": "assets/logo-B_Ap3gNk.png",
+    "src": "resources/js/logo.png"
+  },
+  "resources/js/main.jsx": {
+    "file": "assets/main-mDZQhCJ-.js",
+    "name": "main",
+    "src": "resources/js/main.jsx",
+    "isEntry": true,
+    "css": [
+      "assets/main-Ce8FhuVB.css"
+    ],
+    "assets": [
+      "assets/logo-B_Ap3gNk.png"
+    ]
+  }
+}

@@ -1,0 +1,1700 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\ContentCategory;
+use App\Models\ContentItem;
+use App\Models\EpgSchedule;
+use App\Models\Reseller;
+use App\Models\StreamSource;
+use App\Models\Subscriber;
+use App\Models\UserGroup;
+use Illuminate\Database\DatabaseServiceProvider;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
+
+class XtreamCodeController extends Controller
+{
+    /**
+     * Authenticate subscriber credentials.
+     */
+    protected function authenticateSubscriber($username, $password)
+    {
+        $app = app();
+        if (! $app->bound('request')) {
+            try {
+                $app->instance('request', request());
+            } catch (\Throwable $e) {
+                // Ignore if request context not available
+            }
+        }
+
+        if (! Model::getConnectionResolver()) {
+            if (! $app->bound('db')) {
+                $provider = new DatabaseServiceProvider($app);
+                $provider->register();
+                $provider->boot();
+            }
+            Model::setConnectionResolver($app->make('db'));
+        }
+
+        $username = trim((string) $username);
+        $password = trim((string) $password);
+
+        if ($username === '' || $password === '') {
+            return null;
+        }
+
+        // 1. Match Subscriber by username or name (case-insensitive)
+        $subscriber = Subscriber::whereRaw('LOWER(username) = ?', [strtolower($username)])->first();
+        if (! $subscriber) {
+            $subscriber = Subscriber::whereRaw('LOWER(name) = ?', [strtolower($username)])->first();
+        }
+
+        if ($subscriber) {
+            $isValidPass = false;
+            if ($subscriber->raw_password && $subscriber->raw_password === $password) {
+                $isValidPass = true;
+            } elseif ($subscriber->password && $subscriber->password === $password) {
+                $isValidPass = true;
+            } elseif ($subscriber->password && Hash::check($password, $subscriber->password)) {
+                $isValidPass = true;
+            }
+
+            if ($isValidPass) {
+                // If account is paused, disabled, or suspended, immediately block stream access!
+                if ($subscriber->status && in_array(strtolower($subscriber->status), ['paused', 'disabled', 'suspended'])) {
+                    return null;
+                }
+
+                // Check if account has expired
+                if ($subscriber->expires_at && strtotime($subscriber->expires_at) < time()) {
+                    if ($subscriber->status !== 'expired') {
+                        $subscriber->status = 'expired';
+                        $subscriber->save();
+                    }
+
+                    return null;
+                }
+
+                return $subscriber;
+            }
+        }
+
+        // 2. Fallback: Match Reseller by name or email (case-insensitive)
+        $reseller = Reseller::whereRaw('LOWER(name) = ?', [strtolower($username)])
+            ->orWhereRaw('LOWER(email) = ?', [strtolower($username)])
+            ->first();
+
+        if ($reseller) {
+            $isValidPass = false;
+            if ($reseller->raw_password && $reseller->raw_password === $password) {
+                $isValidPass = true;
+            } elseif ($reseller->password && $reseller->password === $password) {
+                $isValidPass = true;
+            } elseif ($reseller->password && Hash::check($password, $reseller->password)) {
+                $isValidPass = true;
+            }
+
+            if ($isValidPass) {
+                $dummySub = new Subscriber;
+                $dummySub->id = $reseller->id;
+                $dummySub->name = $reseller->name;
+                $dummySub->username = $reseller->name;
+                $dummySub->raw_password = $password;
+                $dummySub->status = 'active';
+                $dummySub->expires_at = now()->addYear();
+
+                return $dummySub;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Get upstream Xtream provider connection details.
+     */
+    private function getUpstreamConfig(): array
+    {
+        // 1. Environment (XTREAM_HOST / XTREAM_USERNAME / XTREAM_PASSWORD), only when all three are set.
+        $envHost = trim((string) config('services.xtream.host'));
+        $envUser = trim((string) config('services.xtream.username'));
+        $envPass = (string) config('services.xtream.password');
+        if ($envHost !== '' && $envUser !== '' && $envPass !== '') {
+            if (! preg_match('#^https?://#i', $envHost)) {
+                $envHost = 'http://'.$envHost;
+            }
+
+            return [
+                'host' => rtrim($envHost, '/'),
+                'username' => $envUser,
+                'password' => $envPass,
+            ];
+        }
+
+        // 2. Active Stream Source, else 3. fallback from XTREAM_DEFAULT_* in .env (empty if unset).
+        $host = (string) config('services.xtream.default_host', '');
+        $user = (string) config('services.xtream.default_username', '');
+        $pass = (string) config('services.xtream.default_password', '');
+
+        try {
+            $source = StreamSource::where('status', 'active')
+                ->where(function ($q) {
+                    $q->where('url', 'like', 'http://%')
+                        ->orWhere('url', 'like', 'https://%');
+                })
+                ->where('url', 'not like', '%xtremetelevisiontv.com%')
+                ->where(function ($q) {
+                    $q->where('url', 'like', '%username=%')
+                        ->orWhereNotNull('username');
+                })
+                ->orderBy('id', 'desc')
+                ->first();
+
+            if ($source && ! empty($source->url)) {
+                $rawUrl = trim($source->url);
+                $parsed = parse_url($rawUrl);
+                if (! empty($parsed['host'])) {
+                    $scheme = $parsed['scheme'] ?? 'http';
+                    $port = ! empty($parsed['port']) ? ':'.$parsed['port'] : '';
+                    $host = "{$scheme}://{$parsed['host']}{$port}";
+                }
+
+                if (! empty($parsed['query'])) {
+                    parse_str($parsed['query'], $queryParams);
+                    if (! empty($queryParams['username'])) {
+                        $user = $queryParams['username'];
+                    }
+                    if (! empty($queryParams['password'])) {
+                        $pass = $queryParams['password'];
+                    }
+                }
+
+                if (! empty($source->username)) {
+                    $user = $source->username;
+                }
+                if (! empty($source->password)) {
+                    $pass = $source->password;
+                }
+            }
+        } catch (\Throwable $e) {
+            // Use defaults if DB lookup fails
+        }
+
+        return [
+            'host' => rtrim($host, '/'),
+            'username' => $user,
+            'password' => $pass,
+        ];
+    }
+
+    /**
+     * Fetch and cache JSON from upstream Xtream provider.
+     */
+    private function fetchUpstream(string $action, array $params = [], int $cacheSeconds = 1800)
+    {
+        $config = $this->getUpstreamConfig();
+        $cacheKey = 'xtream_'.$action.'_'.md5(serialize($params));
+
+        return Cache::remember($cacheKey, $cacheSeconds, function () use ($config, $action, $params) {
+            $queryParams = array_merge([
+                'username' => $config['username'],
+                'password' => $config['password'],
+                'action' => $action,
+            ], $params);
+
+            $url = $config['host'].'/player_api.php?'.http_build_query($queryParams);
+
+            $ch = curl_init($url);
+            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
+            curl_setopt($ch, CURLOPT_TIMEOUT, 30);
+            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 8);
+            curl_setopt($ch, CURLOPT_USERAGENT, 'VLC/3.0.18 LibVLC/3.0.18');
+            $response = curl_exec($ch);
+            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            curl_close($ch);
+
+            if ($httpCode === 200 && $response) {
+                $json = json_decode($response, true);
+                if (is_array($json)) {
+                    return $json;
+                }
+            }
+
+            return null;
+        });
+    }
+
+    /**
+     * Fetch raw JSON string from upstream Xtream provider without memory-heavy decoding.
+     */
+    private function fetchUpstreamRaw(string $action, array $params = [], int $cacheSeconds = 1800): ?string
+    {
+        $config = $this->getUpstreamConfig();
+        $cacheFile = storage_path('framework/cache/xtream_'.$action.'_'.md5(serialize($params)).'.json');
+
+        if (file_exists($cacheFile) && (time() - filemtime($cacheFile)) < $cacheSeconds) {
+            $content = file_get_contents($cacheFile);
+            if ($content !== false && strlen($content) > 2) {
+                return $content;
+            }
+        }
+
+        $queryParams = array_merge([
+            'username' => $config['username'],
+            'password' => $config['password'],
+            'action' => $action,
+        ], $params);
+
+        $url = $config['host'].'/player_api.php?'.http_build_query($queryParams);
+
+        $ch = curl_init($url);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 60);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+        curl_setopt($ch, CURLOPT_USERAGENT, 'VLC/3.0.18 LibVLC/3.0.18');
+        $response = curl_exec($ch);
+        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+
+        if ($httpCode === 200 && $response && (str_starts_with(trim($response), '[') || str_starts_with(trim($response), '{'))) {
+            @file_put_contents($cacheFile, $response);
+
+            return $response;
+        }
+
+        return null;
+    }
+
+    /**
+     * Get pre-cached list of live catalog categories with region tags.
+     */
+    public static function getLiveCatalogCategories(): array
+    {
+        $cacheFile = storage_path('app/live_categories.json');
+        if (file_exists($cacheFile)) {
+            $content = @file_get_contents($cacheFile);
+            if ($content) {
+                $data = json_decode($content, true);
+                if (is_array($data) && ! empty($data)) {
+                    return $data;
+                }
+            }
+        }
+
+        return [];
+    }
+
+    /**
+     * Generate synthetic EPG blocks with archive replay enabled for Catchup TV.
+     */
+    protected function generateCatchupEpg($streamId, bool $isShort = false): array
+    {
+        $listings = [];
+        $now = time();
+        $slotSeconds = 2 * 3600; // 2 hour slots
+
+        if ($isShort) {
+            // For short EPG (live channel guide on TV), start from CURRENT slot right now today!
+            $startBoundary = floor($now / $slotSeconds) * $slotSeconds;
+            $endBoundary = $startBoundary + (24 * 3600); // next 24 hours of programming
+        } else {
+            // For full catchup table, allow 2 days back up to tomorrow
+            $daysBack = 2;
+            $startBoundary = floor(($now - ($daysBack * 86400)) / $slotSeconds) * $slotSeconds;
+            $endBoundary = ceil(($now + 86400) / $slotSeconds) * $slotSeconds;
+        }
+
+        for ($t = $startBoundary; $t < $endBoundary; $t += $slotSeconds) {
+            $slotStart = $t;
+            $slotEnd = $t + $slotSeconds;
+            $dateStr = date('D, M j', $slotStart);
+            $timeStr = date('g:i A', $slotStart).' - '.date('g:i A', $slotEnd);
+            $title = "Program {$timeStr} ({$dateStr})";
+            $desc = "Broadcast programming for {$dateStr} {$timeStr}.";
+
+            $isPastOrNow = ($slotStart <= $now);
+
+            $listings[] = [
+                'id' => (string) $slotStart,
+                'epg_id' => (string) $slotStart,
+                'title' => base64_encode($title),
+                'lang' => 'en',
+                'start' => date('Y-m-d H:i:s', $slotStart),
+                'end' => date('Y-m-d H:i:s', $slotEnd),
+                'description' => base64_encode($desc),
+                'channel_id' => (string) $streamId,
+                'start_timestamp' => (string) $slotStart,
+                'stop_timestamp' => (string) $slotEnd,
+                'now_playing' => ($now >= $slotStart && $now < $slotEnd) ? 1 : 0,
+                'has_archive' => $isPastOrNow ? 1 : 0,
+            ];
+        }
+
+        return [
+            'epg_listings' => $listings,
+        ];
+    }
+
+    /**
+     * Xtream Codes Player API Endpoint (/player_api.php)
+     */
+    public function playerApi(Request $request)
+    {
+        try {
+            $app = app();
+            if ($request && $app) {
+                try {
+                    $app->instance('request', $request);
+                } catch (\Throwable $e) {
+                }
+            }
+
+            $username = $request->query('username', $request->input('username'));
+            $password = $request->query('password', $request->input('password'));
+            $action = $request->query('action', $request->input('action'));
+
+            $subscriber = $this->authenticateSubscriber($username, $password);
+
+            if (! $subscriber) {
+                return response()->json([
+                    'user_info' => [
+                        'auth' => 0,
+                        'status' => 'Disabled',
+                        'message' => 'Invalid username, password, or account expired.',
+                    ],
+                ], 200);
+            }
+
+            $allowedCategories = null;
+            if (! empty($subscriber->group_id)) {
+                try {
+                    $group = UserGroup::find($subscriber->group_id);
+                    if ($group && ! empty($group->categories) && is_array($group->categories) && count($group->categories) > 0) {
+                        $allowedCategories = array_map('strval', $group->categories);
+                    }
+                } catch (\Throwable $e) {
+                }
+            }
+
+            $host = $request->getHost() ?: 'xtremetelevisiontv.com';
+            $scheme = $request->getScheme() ?: 'https';
+            $port = (string) ($request->getPort() ?: ($scheme === 'https' ? '443' : '80'));
+
+            // Action 1: Default Login & User Info
+            if (empty($action)) {
+                return response()->json([
+                    'user_info' => [
+                        'username' => $subscriber->username ?: $username,
+                        'password' => $subscriber->raw_password ?: $password,
+                        'message' => 'Welcome to XTREME CABLE',
+                        'auth' => 1,
+                        'status' => 'Active',
+                        'exp_date' => $subscriber->expires_at ? (string) strtotime($subscriber->expires_at) : '1893456000',
+                        'is_trial' => '0',
+                        'active_cons' => '0',
+                        'created_at' => $subscriber->created_at ? (string) strtotime($subscriber->created_at) : (string) time(),
+                        'max_connections' => (string) max(1, min(6, (int) ($subscriber->max_connections ?: 1))),
+                        'allowed_output_formats' => ['m3u8', 'ts', 'rtmp', 'mp4', 'mkv', 'avi'],
+                    ],
+                    'server_info' => [
+                        'url' => $host,
+                        'port' => $port,
+                        'https_port' => '443',
+                        'server_protocol' => $scheme,
+                        'rtmp_port' => '8888',
+                        'timezone' => config('app.timezone', 'UTC'),
+                        'timestamp_now' => time(),
+                        'time_now' => date('Y-m-d H:i:s'),
+                    ],
+                ]);
+            }
+
+            // Action 2: Live Categories
+            if ($action === 'get_live_categories') {
+                $categories = $this->fetchUpstream('get_live_categories', [], 3600);
+
+                if (! is_array($categories) || empty($categories)) {
+                    $categories = ContentCategory::all()->map(function ($cat) {
+                        return [
+                            'category_id' => (string) $cat->id,
+                            'category_name' => $cat->name,
+                            'parent_id' => 0,
+                        ];
+                    })->values()->all();
+                }
+
+                if ($allowedCategories !== null) {
+                    $categories = array_values(array_filter($categories, function ($cat) use ($allowedCategories) {
+                        return in_array((string) ($cat['category_id'] ?? ''), $allowedCategories, true);
+                    }));
+                }
+
+                return response()->json($categories ?: []);
+            }
+
+            // Action 3: Live Streams
+            if ($action === 'get_live_streams') {
+                $catId = $request->query('category_id', $request->input('category_id'));
+                if ($allowedCategories !== null && $catId !== null && $catId !== '' && ! in_array((string) $catId, $allowedCategories, true)) {
+                    return response()->json([]);
+                }
+
+                $params = [];
+                if ($catId !== null && $catId !== '') {
+                    $params['category_id'] = $catId;
+                }
+
+                $streams = $this->fetchUpstream('get_live_streams', $params, 1800);
+
+                if (! is_array($streams) || empty($streams)) {
+                    $query = ContentItem::where('status', 'active')->where(function ($q) {
+                        $q->where('content_type', 'live_tv')->orWhereNull('content_type');
+                    });
+
+                    if ($catId) {
+                        $query->where('category', $catId);
+                    }
+
+                    $items = $query->get();
+                    $streams = $items->map(function ($item, $idx) use ($scheme, $host) {
+                        return [
+                            'num' => $idx + 1,
+                            'name' => $item->name,
+                            'stream_type' => 'live',
+                            'stream_id' => $item->id,
+                            'stream_icon' => $item->logo_url ?: "{$scheme}://{$host}/build/assets/logo-B_Ap3gNk.png",
+                            'epg_channel_id' => $item->name,
+                            'added' => (string) strtotime($item->created_at),
+                            'category_id' => (string) ($item->category ?: '1'),
+                            'custom_sid' => '',
+                            'tv_archive' => 1,
+                            'direct_source' => (! empty($item->stream_url) ? $item->stream_url : $item->source) ?? '',
+                            'tv_archive_duration' => 7,
+                        ];
+                    })->values()->all();
+                } else {
+                    foreach ($streams as &$st) {
+                        $st['tv_archive'] = 1;
+                        $st['tv_archive_duration'] = 7;
+                    }
+                    unset($st);
+                }
+
+                if ($allowedCategories !== null && ($catId === null || $catId === '')) {
+                    $streams = array_values(array_filter($streams, function ($st) use ($allowedCategories) {
+                        return in_array((string) ($st['category_id'] ?? ''), $allowedCategories, true);
+                    }));
+                }
+
+                return response()->json($streams ?: []);
+            }
+
+            // Action 4: VOD Categories
+            if ($action === 'get_vod_categories') {
+                $categories = $this->fetchUpstream('get_vod_categories', [], 3600);
+
+                if (! is_array($categories) || empty($categories)) {
+                    $categories = ContentCategory::all()->map(function ($cat) {
+                        return [
+                            'category_id' => (string) $cat->id,
+                            'category_name' => $cat->name,
+                            'parent_id' => 0,
+                        ];
+                    })->values()->all();
+                }
+
+                return response()->json($categories ?: []);
+            }
+
+            // Action 5: VOD Streams (Movies)
+            if ($action === 'get_vod_streams') {
+                $catId = $request->query('category_id', $request->input('category_id'));
+                $params = [];
+                if ($catId !== null && $catId !== '') {
+                    $params['category_id'] = $catId;
+                }
+
+                $raw = $this->fetchUpstreamRaw('get_vod_streams', $params, 1800);
+                if ($raw !== null) {
+                    return response($raw, 200, ['Content-Type' => 'application/json']);
+                }
+
+                $query = ContentItem::where('content_type', 'movie')->where('status', 'active');
+                if ($catId) {
+                    $query->where('category', $catId);
+                }
+                $items = $query->get();
+                $streams = $items->map(function ($item, $idx) {
+                    return [
+                        'num' => $idx + 1,
+                        'name' => $item->name,
+                        'stream_type' => 'movie',
+                        'stream_id' => $item->id,
+                        'stream_icon' => $item->logo_url ?? '',
+                        'rating' => '5.0',
+                        'added' => (string) strtotime($item->created_at),
+                        'category_id' => (string) ($item->category ?: '1'),
+                        'container_extension' => 'mp4',
+                        'custom_sid' => '',
+                        'direct_source' => (! empty($item->stream_url) ? $item->stream_url : $item->source) ?? '',
+                    ];
+                })->values()->all();
+
+                return response()->json($streams ?: []);
+            }
+
+            // Action 6: VOD Info
+            if ($action === 'get_vod_info') {
+                $vodId = $request->query('vod_id', $request->input('vod_id'));
+                $info = $this->fetchUpstream('get_vod_info', ['vod_id' => $vodId], 7200);
+
+                return response()->json($info ?: []);
+            }
+
+            // Action 7: Series Categories
+            if ($action === 'get_series_categories') {
+                $categories = $this->fetchUpstream('get_series_categories', [], 3600);
+
+                if (! is_array($categories) || empty($categories)) {
+                    $categories = ContentCategory::all()->map(function ($cat) {
+                        return [
+                            'category_id' => (string) $cat->id,
+                            'category_name' => $cat->name,
+                            'parent_id' => 0,
+                        ];
+                    })->values()->all();
+                }
+
+                return response()->json($categories ?: []);
+            }
+
+            // Action 8: Series List
+            if ($action === 'get_series') {
+                $catId = $request->query('category_id', $request->input('category_id'));
+                $params = [];
+                if ($catId !== null && $catId !== '') {
+                    $params['category_id'] = $catId;
+                }
+
+                $raw = $this->fetchUpstreamRaw('get_series', $params, 1800);
+                if ($raw !== null) {
+                    return response($raw, 200, ['Content-Type' => 'application/json']);
+                }
+
+                $query = ContentItem::where('content_type', 'series')->where('status', 'active');
+                if ($catId) {
+                    $query->where('category', $catId);
+                }
+                $items = $query->get();
+                $series = $items->map(function ($item, $idx) {
+                    return [
+                        'num' => $idx + 1,
+                        'name' => $item->name,
+                        'series_id' => $item->id,
+                        'cover' => '',
+                        'plot' => '',
+                        'cast' => '',
+                        'director' => '',
+                        'genre' => $item->category ?? '',
+                        'releaseDate' => date('Y-m-d'),
+                        'rating' => '5.0',
+                        'category_id' => (string) ($item->category ?: '1'),
+                    ];
+                })->values()->all();
+
+                return response()->json($series ?: []);
+            }
+
+            // Action 9: Series Info (Seasons & Episodes)
+            if ($action === 'get_series_info') {
+                $seriesId = $request->query('series_id', $request->input('series_id'));
+                $info = $this->fetchUpstream('get_series_info', ['series_id' => $seriesId], 7200);
+
+                return response()->json($info ?: []);
+            }
+
+            // Action 10: EPG
+            if ($action === 'get_short_epg') {
+                $streamId = $request->query('stream_id', $request->input('stream_id'));
+                $params = ['stream_id' => $streamId];
+                if ($request->filled('limit')) {
+                    $params['limit'] = $request->query('limit', $request->input('limit'));
+                }
+                $epg = $this->fetchUpstream('get_short_epg', $params, 600);
+
+                if (! is_array($epg) || empty($epg['epg_listings']) || isset($epg['error'])) {
+                    $epg = $this->generateCatchupEpg($streamId, true);
+                }
+
+                return response()->json($epg ?: ['epg_listings' => []]);
+            }
+
+            if ($action === 'get_simple_data_table') {
+                $streamId = $request->query('stream_id', $request->input('stream_id'));
+                $params = ['stream_id' => $streamId];
+                $table = $this->fetchUpstream('get_simple_data_table', $params, 600);
+
+                if (! is_array($table) || empty($table['epg_listings']) || isset($table['error'])) {
+                    $table = $this->generateCatchupEpg($streamId, false);
+                }
+
+                return response()->json($table ?: ['epg_listings' => []]);
+            }
+
+            // Generic proxy for any other Xtream Codes action
+            if (str_starts_with($action, 'get_')) {
+                $allParams = $request->except(['username', 'password', 'action']);
+                $res = $this->fetchUpstream($action, $allParams, 1800);
+                if ($res !== null) {
+                    return response()->json($res);
+                }
+            }
+
+            return response()->json([]);
+        } catch (\Throwable $e) {
+            Log::error('playerApi error: '.$e->getMessage(), ['trace' => $e->getTraceAsString()]);
+
+            return response()->json([
+                'user_info' => [
+                    'auth' => 0,
+                    'status' => 'Disabled',
+                    'message' => 'Internal server error: '.$e->getMessage(),
+                ],
+            ], 200);
+        }
+    }
+
+    /**
+     * M3U & M3U8 Playlist Generator (/get.php)
+     */
+    public function getM3u(Request $request)
+    {
+        try {
+            $app = app();
+            if ($request && ! $app->bound('request')) {
+                $app->instance('request', $request);
+            }
+
+            $username = $request->query('username', $request->input('username'));
+            $password = $request->query('password', $request->input('password'));
+            $output = $request->query('output', 'ts');
+
+            $subscriber = $this->authenticateSubscriber($username, $password);
+
+            if (! $subscriber) {
+                return response("#EXTM3U\n#Invalid credentials or account expired\n", 200, [
+                    'Content-Type' => 'text/plain',
+                ]);
+            }
+
+            $allowedCategories = null;
+            if (! empty($subscriber->group_id)) {
+                try {
+                    $group = UserGroup::find($subscriber->group_id);
+                    if ($group && ! empty($group->categories) && is_array($group->categories) && count($group->categories) > 0) {
+                        $allowedCategories = array_map('strval', $group->categories);
+                    }
+                } catch (\Throwable $e) {
+                }
+            }
+
+            $scheme = $request ? $request->getScheme() : 'https';
+            $host = $request ? $request->getHost() : 'xtremetelevisiontv.com';
+            $portStr = ($request && $request->getPort() && ! in_array($request->getPort(), [80, 443])) ? ':'.$request->getPort() : '';
+            $baseUrl = "{$scheme}://{$host}{$portStr}";
+
+            $epgUrl = "{$baseUrl}/xmltv.php?username={$username}&password={$password}";
+            $m3u = "#EXTM3U url-tvg=\"{$epgUrl}\"\n";
+
+            $items = ContentItem::where('status', 'active')->get();
+
+            $ext = $output === 'm3u8' ? 'm3u8' : 'ts';
+            if (! $items->isEmpty()) {
+                foreach ($items as $item) {
+                    if ($allowedCategories !== null && ! in_array((string) $item->category, $allowedCategories, true) && ! in_array((string) $item->id, $allowedCategories, true)) {
+                        continue;
+                    }
+                    $categoryName = $item->category ?: 'General';
+                    $streamUrl = "{$baseUrl}/live/{$username}/{$password}/{$item->id}.{$ext}";
+
+                    $m3u .= "#EXTINF:-1 tvg-id=\"{$item->id}\" tvg-name=\"{$item->name}\" group-title=\"{$categoryName}\" catchup=\"default\" catchup-days=\"7\",{$item->name}\n";
+                    $m3u .= "{$streamUrl}\n";
+                }
+            } else {
+                $upstreamStreams = $this->fetchUpstream('get_live_streams', [], 1800);
+                if (is_array($upstreamStreams)) {
+                    foreach ($upstreamStreams as $st) {
+                        $cid = (string) ($st['category_id'] ?? '');
+                        if ($allowedCategories !== null && ! in_array($cid, $allowedCategories, true)) {
+                            continue;
+                        }
+                        $sid = $st['stream_id'] ?? '';
+                        $name = $st['name'] ?? "Stream {$sid}";
+                        $catName = $st['category_name'] ?? 'Live TV';
+                        $logo = $st['stream_icon'] ?? '';
+                        $streamUrl = "{$baseUrl}/live/{$username}/{$password}/{$sid}.{$ext}";
+
+                        $m3u .= "#EXTINF:-1 tvg-id=\"{$sid}\" tvg-name=\"{$name}\" tvg-logo=\"{$logo}\" group-title=\"{$catName}\" catchup=\"default\" catchup-days=\"7\",{$name}\n";
+                        $m3u .= "{$streamUrl}\n";
+                    }
+                }
+            }
+
+            return response($m3u, 200, [
+                'Content-Type' => 'audio/x-mpegurl',
+                'Content-Disposition' => 'attachment; filename="xtreamcable_'.$username.'.m3u"',
+            ]);
+        } catch (\Throwable $e) {
+            return response("#EXTM3U\n#Error: ".$e->getMessage()."\n", 200, [
+                'Content-Type' => 'text/plain',
+            ]);
+        }
+    }
+
+    /**
+     * Cache key for resolved VOD container extensions.
+     * "v2": entries written by the old substring matcher (key "vod_ext_<id>") could belong to a
+     * different movie, so they are deliberately never read again.
+     */
+    private const VOD_EXT_CACHE_PREFIX = 'vod_ext_v2_';
+
+    private const VOD_EXT_CACHE_SECONDS = 86400 * 7;
+
+    /** Upstream statuses that usually mean "line busy / connection limit reached" and may clear after a moment. */
+    private const STREAM_RETRYABLE_STATUSES = [401, 403, 429, 458, 503, 509, 513];
+
+    /** Total upstream attempts for a retryable status (first try included). */
+    private const STREAM_MAX_ATTEMPTS = 3;
+
+    /** Drop an upstream transfer that delivers no data at all for this long (stalled provider / dead socket). */
+    private const STREAM_STALL_SECONDS = 300;
+
+    /** A stream slot that has not been refreshed for this long is treated as gone. */
+    private const STREAM_SLOT_STALE_SECONDS = 120;
+
+    private const STREAM_SLOT_HEARTBEAT_SECONDS = 15;
+
+    /**
+     * Resolve the exact upstream container extension for a VOD stream ID.
+     */
+    protected function getVodExtension($streamId, $requestedExt = 'mp4'): string
+    {
+        $streamId = trim((string) $streamId);
+        $requested = $this->normalizeExtension($requestedExt) ?? 'mp4';
+
+        $item = ContentItem::find($streamId);
+        if ($item) {
+            $url = $item->stream_url ?: $item->source;
+            if (! empty($url)) {
+                $path = parse_url($url, PHP_URL_PATH);
+                if ($path) {
+                    $ext = pathinfo($path, PATHINFO_EXTENSION);
+                    if (! empty($ext)) {
+                        return strtolower($ext);
+                    }
+                }
+            }
+        }
+
+        if ($streamId === '') {
+            return $requested;
+        }
+
+        $cached = $this->normalizeExtension(Cache::get(self::VOD_EXT_CACHE_PREFIX.$streamId));
+        if ($cached) {
+            return $cached;
+        }
+
+        // Exact-ID lookup in the cached provider catalog (never a prefix / neighbouring-entry match).
+        $ext = $this->findVodExtensionInCatalogCache($streamId);
+        if ($ext) {
+            $this->rememberVodExtension($streamId, $ext);
+
+            return $ext;
+        }
+
+        // Fast upstream lookup using get_vod_info
+        try {
+            $info = $this->fetchUpstream('get_vod_info', ['vod_id' => $streamId], 86400 * 7);
+            $ext = $this->normalizeExtension($info['movie_data']['container_extension'] ?? $info['info']['container_extension'] ?? null);
+            if ($ext) {
+                $this->rememberVodExtension($streamId, $ext);
+
+                return $ext;
+            }
+        } catch (\Throwable $e) {
+        }
+
+        // The extension the player asked for comes from the provider's own catalog entry.
+        // It is used as-is but NOT cached, so a later exact lookup can still win.
+        return $requested;
+    }
+
+    private function normalizeExtension($ext): ?string
+    {
+        $ext = strtolower(trim(ltrim(trim((string) $ext), '.')));
+
+        return preg_match('/^[a-z0-9]{1,5}$/', $ext) ? $ext : null;
+    }
+
+    private function rememberVodExtension(string $streamId, string $ext): void
+    {
+        Cache::put(self::VOD_EXT_CACHE_PREFIX.$streamId, $ext, self::VOD_EXT_CACHE_SECONDS);
+    }
+
+    private function forgetVodExtension(string $streamId): void
+    {
+        Cache::forget(self::VOD_EXT_CACHE_PREFIX.$streamId);
+    }
+
+    /**
+     * Find the container_extension of exactly this stream_id in the cached get_vod_streams files.
+     * Only the JSON object that owns the matching "stream_id" is read, so a similar ID (prefix)
+     * or a neighbouring movie can never supply the extension.
+     */
+    private function findVodExtensionInCatalogCache(string $streamId): ?string
+    {
+        $files = glob(storage_path('framework/cache/xtream_get_vod_streams_*.json')) ?: [];
+        $idPattern = '/"stream_id"\s*:\s*"?'.preg_quote($streamId, '/').'"?\s*[,}]/';
+
+        foreach ($files as $file) {
+            $content = @file_get_contents($file);
+            if (! $content || ! preg_match_all($idPattern, $content, $matches, PREG_OFFSET_CAPTURE)) {
+                continue;
+            }
+
+            foreach ($matches[0] as $match) {
+                $entry = $this->extractJsonObjectAt($content, (int) $match[1]);
+                if (! is_array($entry) || trim((string) ($entry['stream_id'] ?? '')) !== $streamId) {
+                    continue;
+                }
+
+                $ext = $this->normalizeExtension($entry['container_extension'] ?? null);
+                if ($ext) {
+                    return $ext;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Decode the innermost JSON object that contains byte offset $offset.
+     */
+    private function extractJsonObjectAt(string $content, int $offset): ?array
+    {
+        $start = strrpos($content, '{', $offset - strlen($content));
+        if ($start === false) {
+            return null;
+        }
+
+        $length = strlen($content);
+        $limit = min($length, $start + 65536);
+        $depth = 0;
+        $inString = false;
+
+        for ($i = $start; $i < $limit; $i++) {
+            $c = $content[$i];
+            if ($inString) {
+                if ($c === '\\') {
+                    $i++;
+                } elseif ($c === '"') {
+                    $inString = false;
+                }
+
+                continue;
+            }
+            if ($c === '"') {
+                $inString = true;
+            } elseif ($c === '{' || $c === '[') {
+                $depth++;
+            } elseif ($c === '}' || $c === ']') {
+                $depth--;
+                if ($depth === 0) {
+                    $decoded = json_decode(substr($content, $start, $i - $start + 1), true);
+
+                    return is_array($decoded) ? $decoded : null;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Proxy video/audio stream directly to client with transparent Range and HTTP 206 forwarding.
+     *
+     * Upstream failures are returned to the player with a real error status (never an empty 200),
+     * the upstream connection is closed as soon as the viewer disconnects, and live streams are only
+     * cut when the subscriber exceeds their own max_connections.
+     *
+     * ($attempt is kept for signature compatibility; retries are handled internally.)
+     */
+    protected function proxyStream(string $targetUrl, string $defaultContentType = 'video/mp2t', ?Request $request = null, ?string $streamId = null, ?string $contextType = null, $subscriber = null, int $attempt = 1)
+    {
+        $rangeHeader = null;
+        if ($request) {
+            $rangeHeader = $request->header('Range') ?: $request->server('HTTP_RANGE');
+        } elseif (! empty($_SERVER['HTTP_RANGE'])) {
+            $rangeHeader = $_SERVER['HTTP_RANGE'];
+        }
+
+        // Keep running after the viewer disconnects so the write callback can see the abort,
+        // stop cURL and close the upstream socket (instead of PHP dying mid-transfer and leaking it).
+        @ignore_user_abort(true);
+        @set_time_limit(0);
+        if (function_exists('apache_setenv')) {
+            @apache_setenv('no-gzip', '1');
+        }
+        @ini_set('zlib.output_compression', 'Off');
+
+        while (ob_get_level() > 0) {
+            ob_end_clean();
+        }
+
+        $isHeadRequest = ($request && $request->isMethod('HEAD')) || (! empty($_SERVER['REQUEST_METHOD']) && strtoupper($_SERVER['REQUEST_METHOD']) === 'HEAD');
+
+        // A HEAD probe is not a playback connection: it must not count against (or cut) running streams.
+        $slot = $isHeadRequest ? null : $this->registerStreamSlot($subscriber, $contextType);
+        $started = microtime(true);
+        $attempts = 0;
+        $fallbackUsed = null;
+
+        try {
+            $result = $this->relayUpstream($targetUrl, $defaultContentType, $rangeHeader, $isHeadRequest, $contextType, $slot);
+            $attempts = 1;
+
+            // Connection-limit style refusals can clear once a previous stream on the line has closed.
+            while (! $result['headers_sent'] && $result['stopped'] === null && ! $isHeadRequest
+                && in_array($result['http_code'], self::STREAM_RETRYABLE_STATUSES, true)
+                && $attempts < self::STREAM_MAX_ATTEMPTS && ! connection_aborted()) {
+                usleep(500000 * $attempts);
+                $attempts++;
+                $result = $this->relayUpstream($targetUrl, $defaultContentType, $rangeHeader, $isHeadRequest, $contextType, $slot);
+            }
+
+            // Movies: the provider may store this title under a different container. Try the extension
+            // the player asked for and the mp4<->mkv twin, once each, and remember what actually works.
+            if (! $result['headers_sent'] && $result['stopped'] === null && $contextType === 'movie' && $streamId
+                && in_array($result['http_code'], [404, 410], true)
+                && ($base = $this->providerMovieUrlBase($targetUrl, $streamId)) !== null) {
+                $this->forgetVodExtension($streamId);
+                $currentExt = $this->normalizeExtension(pathinfo(parse_url($targetUrl, PHP_URL_PATH) ?? '', PATHINFO_EXTENSION));
+
+                foreach ($this->vodFallbackExtensions($currentExt, $request) as $altExt) {
+                    if (connection_aborted()) {
+                        break;
+                    }
+                    $altType = ($altExt === 'mkv') ? 'video/x-matroska' : 'video/mp4';
+                    $altResult = $this->relayUpstream($base.'.'.$altExt, $altType, $rangeHeader, $isHeadRequest, $contextType, $slot);
+                    $attempts++;
+                    if ($altResult['headers_sent']) {
+                        $this->rememberVodExtension($streamId, $altExt);
+                        $fallbackUsed = $altExt;
+                    }
+                    if ($altResult['headers_sent'] || $altResult['stopped'] !== null) {
+                        $result = $altResult;
+                        break;
+                    }
+                }
+            }
+
+            $clientStatus = null;
+            if (! $result['headers_sent'] && $result['stopped'] !== 'client_aborted') {
+                $clientStatus = $this->sendStreamError($result, $isHeadRequest);
+            }
+
+            $this->logStreamOutcome($result, [
+                'context' => $contextType,
+                'stream_id' => $streamId,
+                'ext' => $this->normalizeExtension(pathinfo(parse_url($targetUrl, PHP_URL_PATH) ?? '', PATHINFO_EXTENSION)),
+                'fallback_ext' => $fallbackUsed,
+                'attempts' => $attempts,
+                'client_status' => $clientStatus,
+                'head' => $isHeadRequest,
+                'range' => $rangeHeader ? true : false,
+                'subscriber_id' => $subscriber->id ?? null,
+                'seconds' => round(microtime(true) - $started, 2),
+            ]);
+        } finally {
+            $this->releaseStreamSlot($slot);
+        }
+
+        exit;
+    }
+
+    /**
+     * One upstream transfer. Never exits; returns what happened.
+     *
+     * @return array{headers_sent: bool, http_code: int, curl_errno: int, stopped: ?string, bytes: int}
+     */
+    private function relayUpstream(string $targetUrl, string $defaultContentType, ?string $rangeHeader, bool $isHeadRequest, ?string $contextType, ?array $slot): array
+    {
+        $headers = [
+            'User-Agent: VLC/3.0.18 LibVLC/3.0.18',
+            'Accept: */*',
+            'Connection: close',
+        ];
+
+        // Only send Range to upstream if the client specifically asked for a Range.
+        // A plain HEAD on a movie is probed with a 2-byte GET (many Xtream providers mishandle HEAD);
+        // emitStreamHeaders() converts the answer back into full-file headers.
+        if ($rangeHeader) {
+            $headers[] = 'Range: '.$rangeHeader;
+        } elseif ($isHeadRequest && $contextType === 'movie') {
+            $headers[] = 'Range: bytes=0-1';
+        }
+
+        $ch = curl_init($targetUrl);
+        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
+        curl_setopt($ch, CURLOPT_MAXREDIRS, 5);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 0);
+        curl_setopt($ch, CURLOPT_LOW_SPEED_LIMIT, 1);
+        curl_setopt($ch, CURLOPT_LOW_SPEED_TIME, self::STREAM_STALL_SECONDS);
+        curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
+        curl_setopt($ch, CURLOPT_AUTOREFERER, true);
+
+        $headersSent = false;
+        $finalHttpCode = 0;
+        $collectedHeaders = [];
+        $isRedirecting = false;
+        $stopped = null;
+        $bytes = 0;
+        $lastCheck = microtime(true);
+        $lastHeartbeat = time();
+
+        curl_setopt($ch, CURLOPT_HEADERFUNCTION, function ($ch, $headerLine) use (&$finalHttpCode, &$collectedHeaders, &$isRedirecting) {
+            $len = strlen($headerLine);
+            $trimmed = trim($headerLine);
+            if (empty($trimmed)) {
+                return $len;
+            }
+
+            if (preg_match('#^HTTP/\S+\s+(\d{3})#i', $trimmed, $m)) {
+                $code = (int) $m[1];
+                if (in_array($code, [301, 302, 303, 307, 308])) {
+                    $isRedirecting = true;
+                    $collectedHeaders = [];
+                } else {
+                    $isRedirecting = false;
+                    $finalHttpCode = $code;
+                    $collectedHeaders = [];
+                }
+
+                return $len;
+            }
+
+            if (! $isRedirecting) {
+                $colonPos = strpos($trimmed, ':');
+                if ($colonPos !== false) {
+                    $name = strtolower(trim(substr($trimmed, 0, $colonPos)));
+                    $value = trim(substr($trimmed, $colonPos + 1));
+
+                    if ($name === 'accept-ranges') {
+                        $collectedHeaders['accept-ranges'] = 'Accept-Ranges: bytes';
+                    } elseif (in_array($name, ['content-type', 'content-length', 'content-range', 'content-disposition'])) {
+                        $collectedHeaders[$name] = "{$name}: {$value}";
+                    }
+                }
+            }
+
+            return $len;
+        });
+
+        curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $chunk) use (&$headersSent, &$finalHttpCode, &$collectedHeaders, &$stopped, &$bytes, &$lastCheck, &$lastHeartbeat, $defaultContentType, $isHeadRequest, $rangeHeader, $contextType, $slot) {
+            // Viewer disconnected: stop cURL so the upstream connection is closed right away.
+            if (connection_aborted() || connection_status() !== CONNECTION_NORMAL) {
+                $stopped = 'client_aborted';
+
+                return 0;
+            }
+
+            if ($slot) {
+                $now = microtime(true);
+                if ($contextType === 'live' && ($now - $lastCheck) >= 0.8) {
+                    $lastCheck = $now;
+                    // Cut only when this stream was evicted because the subscriber exceeded max_connections.
+                    if (! $this->isStreamSlotActive($slot)) {
+                        $stopped = 'yielded';
+
+                        return 0;
+                    }
+                }
+                if ((time() - $lastHeartbeat) >= self::STREAM_SLOT_HEARTBEAT_SECONDS) {
+                    $lastHeartbeat = time();
+                    $this->touchStreamSlot($slot);
+                }
+            }
+
+            // Upstream error body: discard it (never forward provider HTML/JSON into a video player).
+            if ($finalHttpCode >= 400) {
+                return strlen($chunk);
+            }
+
+            if (! $headersSent) {
+                $this->emitStreamHeaders($finalHttpCode, $collectedHeaders, $rangeHeader, $isHeadRequest, $contextType, $defaultContentType);
+                $headersSent = true;
+
+                // HEAD: headers are all the player wants; stop before any body is relayed.
+                if ($isHeadRequest) {
+                    $stopped = 'head_done';
+
+                    return 0;
+                }
+            }
+
+            echo $chunk;
+            flush();
+            $bytes += strlen($chunk);
+
+            if (connection_aborted()) {
+                $stopped = 'client_aborted';
+
+                return 0;
+            }
+
+            return strlen($chunk);
+        });
+
+        try {
+            curl_exec($ch);
+            $curlErrno = curl_errno($ch);
+        } finally {
+            curl_close($ch);
+            unset($ch);
+        }
+
+        // Upstream answered successfully but with no body (e.g. empty file or HEAD-style reply).
+        if (! $headersSent && $stopped === null && $curlErrno === 0 && $finalHttpCode >= 200 && $finalHttpCode < 400) {
+            $this->emitStreamHeaders($finalHttpCode, $collectedHeaders, $rangeHeader, $isHeadRequest, $contextType, $defaultContentType);
+            $headersSent = true;
+        }
+
+        return [
+            'headers_sent' => $headersSent,
+            'http_code' => $finalHttpCode,
+            'curl_errno' => $curlErrno,
+            'stopped' => $stopped,
+            'bytes' => $bytes,
+        ];
+    }
+
+    /**
+     * Send the success status + headers for a relayed stream.
+     */
+    private function emitStreamHeaders(int $finalHttpCode, array $collectedHeaders, ?string $rangeHeader, bool $isHeadRequest, ?string $contextType, string $defaultContentType): void
+    {
+        if ($isHeadRequest && ! $rangeHeader && $contextType === 'movie') {
+            // We probed upstream with "Range: bytes=0-1". Report the whole file, not the 2-byte probe.
+            $total = null;
+            if (! empty($collectedHeaders['content-range']) && preg_match('#/\s*(\d+)\s*$#', $collectedHeaders['content-range'], $m)) {
+                $total = $m[1];
+            }
+            if ($total !== null) {
+                $collectedHeaders['content-length'] = "content-length: {$total}";
+            } elseif ($finalHttpCode !== 200) {
+                unset($collectedHeaders['content-length']); // size unknown; better none than a wrong one
+            }
+            unset($collectedHeaders['content-range']);
+            $sendCode = 200;
+        } elseif ($rangeHeader && ! empty($collectedHeaders['content-range'])) {
+            $sendCode = 206;
+        } else {
+            $sendCode = ($finalHttpCode === 206 || $finalHttpCode === 0) ? 200 : $finalHttpCode;
+        }
+
+        http_response_code($sendCode);
+
+        foreach ($collectedHeaders as $name => $hdr) {
+            if ($name === 'accept-ranges') {
+                continue;
+            }
+            if ($sendCode !== 206 && $name === 'content-range') {
+                continue;
+            }
+            if ($contextType === 'live' && in_array($name, ['content-length', 'content-range'])) {
+                continue;
+            }
+            header($hdr, true);
+        }
+
+        if ($contextType === 'movie') {
+            header('Accept-Ranges: bytes', true);
+        }
+
+        if (empty($collectedHeaders['content-type'])) {
+            header("Content-Type: {$defaultContentType}", true);
+        }
+
+        header('Access-Control-Allow-Origin: *', true);
+        header('Access-Control-Allow-Headers: Range, Origin, Content-Type, Accept', true);
+        header('Cache-Control: no-cache, no-store, must-revalidate', true);
+        header('Pragma: no-cache', true);
+        header('Expires: 0', true);
+        header('X-Accel-Buffering: no', true);
+        header('X-LiteSpeed-Buffer: no', true);
+        header('X-LiteSpeed-Abort-On-Done: 1', true);
+    }
+
+    /**
+     * Tell the player why the stream failed, with a real HTTP status. Returns the status sent.
+     */
+    private function sendStreamError(array $result, bool $isHeadRequest): int
+    {
+        $code = $result['http_code'];
+
+        if ($result['stopped'] === 'yielded') {
+            [$status, $message] = [409, 'Stream replaced by a newer stream on this line (connection limit reached).'];
+        } elseif ($code === 0 || $result['curl_errno'] !== 0 && $code < 400) {
+            [$status, $message] = ($result['curl_errno'] === CURLE_OPERATION_TIMEDOUT)
+                ? [504, 'Stream provider timed out.']
+                : [502, 'Stream provider unreachable.'];
+        } elseif ($code === 404 || $code === 410) {
+            [$status, $message] = [404, 'Stream not found at provider.'];
+        } elseif ($code === 416) {
+            [$status, $message] = [416, 'Requested range not satisfiable.'];
+        } elseif (in_array($code, self::STREAM_RETRYABLE_STATUSES, true)) {
+            [$status, $message] = [503, 'Stream provider refused the connection (line busy or connection limit reached).'];
+        } else {
+            [$status, $message] = [502, 'Stream provider error.'];
+        }
+
+        if (! headers_sent()) {
+            http_response_code($status);
+            header('Content-Type: text/plain; charset=utf-8', true);
+            header('Cache-Control: no-store', true);
+            header('Access-Control-Allow-Origin: *', true);
+            header('X-Stream-Upstream-Status: '.($code ?: 'none'), true);
+            if ($status === 503) {
+                header('Retry-After: 5', true);
+            }
+        }
+        if (! $isHeadRequest) {
+            echo $message."\n";
+        }
+
+        return $status;
+    }
+
+    /**
+     * Log failures only. No URLs, hosts or credentials are written.
+     */
+    private function logStreamOutcome(array $result, array $context): void
+    {
+        $context['upstream_status'] = $result['http_code'];
+        $context['curl_errno'] = $result['curl_errno'];
+        $context['curl_error'] = $result['curl_errno'] ? curl_strerror($result['curl_errno']) : null;
+        $context['stopped'] = $result['stopped'];
+        $context['bytes'] = $result['bytes'];
+
+        try {
+            if ($context['client_status'] !== null) {
+                Log::warning('stream.upstream_failure', $context);
+            } elseif ($context['fallback_ext'] !== null) {
+                Log::info('stream.extension_fallback', $context);
+            } elseif ($result['stopped'] === null && $result['curl_errno'] !== 0) {
+                Log::warning('stream.upstream_interrupted', $context);
+            }
+        } catch (\Throwable $e) {
+        }
+    }
+
+    /**
+     * "{host}/movie/{user}/{pass}/{streamId}" when $targetUrl is a provider movie URL, else null.
+     */
+    private function providerMovieUrlBase(string $targetUrl, string $streamId): ?string
+    {
+        $config = $this->getUpstreamConfig();
+        $base = "{$config['host']}/movie/{$config['username']}/{$config['password']}/{$streamId}";
+
+        return str_starts_with($targetUrl, $base.'.') ? $base : null;
+    }
+
+    /**
+     * Alternative containers to try for a movie: the extension the player requested, then the mp4/mkv twin.
+     */
+    private function vodFallbackExtensions(?string $currentExt, ?Request $request): array
+    {
+        $candidates = [];
+        $requested = $request ? $this->normalizeExtension($request->route('ext')) : null;
+        if ($requested && $requested !== $currentExt) {
+            $candidates[] = $requested;
+        }
+        $twin = $currentExt === 'mp4' ? 'mkv' : ($currentExt === 'mkv' ? 'mp4' : null);
+        if ($twin && ! in_array($twin, $candidates, true)) {
+            $candidates[] = $twin;
+        }
+
+        return array_slice($candidates, 0, 2);
+    }
+
+    /**
+     * Subscriber connection limit, same rule as advertised to apps in player_api (user_info.max_connections).
+     */
+    private function subscriberConnectionLimit($subscriber): int
+    {
+        return max(1, min(6, (int) ($subscriber->max_connections ?: 1)));
+    }
+
+    /**
+     * Register a running stream for this subscriber. If that takes the subscriber over their own
+     * max_connections, the oldest LIVE streams are evicted (they stop within ~1 s). Movies are never cut.
+     */
+    private function registerStreamSlot($subscriber, ?string $contextType): ?array
+    {
+        if (! $subscriber || empty($subscriber->id) || ! in_array($contextType, ['live', 'movie'], true)) {
+            return null;
+        }
+
+        // Reseller logins use an unsaved stand-in subscriber whose id is the reseller id: keep them apart.
+        $key = 'stream_slots_'.($subscriber->exists ? 's' : 'r').'_'.$subscriber->id;
+        $token = bin2hex(random_bytes(8));
+        $limit = $this->subscriberConnectionLimit($subscriber);
+
+        $this->mutateStreamSlots($key, function (array $slots) use ($token, $contextType, $limit) {
+            $slots[$token] = ['type' => $contextType, 'started' => microtime(true), 'seen' => time()];
+
+            while (count($slots) > $limit) {
+                $oldestLive = null;
+                foreach ($slots as $t => $s) {
+                    if ($t !== $token && ($s['type'] ?? null) === 'live'
+                        && ($oldestLive === null || $s['started'] < $slots[$oldestLive]['started'])) {
+                        $oldestLive = $t;
+                    }
+                }
+                if ($oldestLive === null) {
+                    break;
+                }
+                unset($slots[$oldestLive]);
+            }
+
+            return $slots;
+        });
+
+        return ['key' => $key, 'token' => $token, 'type' => $contextType];
+    }
+
+    private function isStreamSlotActive(array $slot): bool
+    {
+        try {
+            $slots = Cache::get($slot['key']);
+        } catch (\Throwable $e) {
+            return true;
+        }
+
+        // No registry at all (cache cleared / unavailable): never cut a stream on missing data.
+        return ! is_array($slots) || isset($slots[$slot['token']]);
+    }
+
+    private function touchStreamSlot(array $slot): void
+    {
+        $this->mutateStreamSlots($slot['key'], function (array $slots) use ($slot) {
+            if (isset($slots[$slot['token']])) {
+                $slots[$slot['token']]['seen'] = time();
+            } elseif ($slot['type'] === 'movie') {
+                // A movie paused for a long time may have been pruned as stale; it is still running.
+                $slots[$slot['token']] = ['type' => 'movie', 'started' => microtime(true), 'seen' => time()];
+            }
+
+            return $slots;
+        });
+    }
+
+    private function releaseStreamSlot(?array $slot): void
+    {
+        if (! $slot) {
+            return;
+        }
+
+        $this->mutateStreamSlots($slot['key'], function (array $slots) use ($slot) {
+            unset($slots[$slot['token']]);
+
+            return $slots;
+        });
+    }
+
+    private function mutateStreamSlots(string $key, callable $mutator): void
+    {
+        $apply = function () use ($key, $mutator) {
+            $slots = Cache::get($key);
+            $slots = is_array($slots) ? $slots : [];
+            $now = time();
+            $slots = array_filter($slots, fn ($s) => is_array($s) && ($now - ($s['seen'] ?? 0)) <= self::STREAM_SLOT_STALE_SECONDS);
+            $slots = $mutator($slots);
+            if ($slots) {
+                Cache::put($key, $slots, 21600);
+            } else {
+                Cache::forget($key);
+            }
+        };
+
+        try {
+            Cache::lock('lock_'.$key, 5)->block(3, $apply);
+        } catch (\Throwable $e) {
+            try {
+                $apply();
+            } catch (\Throwable $e) {
+            }
+        }
+    }
+
+    /**
+     * Proxy HLS chunks (/hls/{any})
+     */
+    public function proxyHls(Request $request, $any = '')
+    {
+        $path = $request->path();
+        $path = preg_replace('#^public/#', '', $path);
+        $hlsHost = rtrim((string) config('services.xtream.hls_host', ''), '/');
+        if ($hlsHost === '') {
+            return response('HLS source is not configured.', 503);
+        }
+        if (! preg_match('#^https?://#i', $hlsHost)) {
+            $hlsHost = 'http://'.$hlsHost;
+        }
+        $targetUrl = "{$hlsHost}/{$path}";
+
+        return $this->proxyStream($targetUrl, 'video/mp2t', $request, null, 'live');
+    }
+
+    /**
+     * Live TV Stream Route (/live/{username}/{password}/{stream_id}.{ext})
+     */
+    public function streamLive(Request $request, $username, $password, $stream_id, $ext = 'ts')
+    {
+        $subscriber = $this->authenticateSubscriber($username, $password);
+
+        if (! $subscriber) {
+            return response("Unauthorized stream access\n", 403);
+        }
+
+        $item = ContentItem::find($stream_id);
+        $itemUrl = $item ? (! empty($item->stream_url) ? $item->stream_url : $item->source) : null;
+        if ($itemUrl && (str_starts_with($itemUrl, 'http://') || str_starts_with($itemUrl, 'https://'))) {
+            $targetUrl = $itemUrl;
+        } else {
+            $config = $this->getUpstreamConfig();
+            $cleanExt = ltrim($ext ?: 'ts', '.');
+            $targetUrl = "{$config['host']}/live/{$config['username']}/{$config['password']}/{$stream_id}.{$cleanExt}";
+        }
+
+        if ($request->query('redirect') === '1') {
+            return redirect()->away($targetUrl, 302, ['Access-Control-Allow-Origin' => '*']);
+        }
+
+        $contentType = (strtolower($ext) === 'm3u8') ? 'application/x-mpegURL' : 'video/mp2t';
+
+        return $this->proxyStream($targetUrl, $contentType, $request, (string) $stream_id, 'live', $subscriber);
+    }
+
+    /**
+     * VOD Movie Stream Route (/movie/{username}/{password}/{stream_id}.{ext})
+     */
+    public function streamMovie(Request $request, $username, $password, $stream_id, $ext = 'mp4')
+    {
+        $subscriber = $this->authenticateSubscriber($username, $password);
+
+        if (! $subscriber) {
+            return response("Unauthorized stream access\n", 403);
+        }
+
+        $item = ContentItem::find($stream_id);
+        $itemUrl = $item ? (! empty($item->stream_url) ? $item->stream_url : $item->source) : null;
+        if ($itemUrl && (str_starts_with($itemUrl, 'http://') || str_starts_with($itemUrl, 'https://'))) {
+            $targetUrl = $itemUrl;
+            $cleanExt = pathinfo(parse_url($itemUrl, PHP_URL_PATH) ?? '', PATHINFO_EXTENSION) ?: $ext;
+        } else {
+            $config = $this->getUpstreamConfig();
+            $cleanExt = $this->getVodExtension($stream_id, $ext);
+            $targetUrl = "{$config['host']}/movie/{$config['username']}/{$config['password']}/{$stream_id}.{$cleanExt}";
+        }
+
+        if ($request->query('redirect') === '1') {
+            return redirect()->away($targetUrl, 302, [
+                'Access-Control-Allow-Origin' => '*',
+                'Access-Control-Allow-Headers' => 'Range, Origin, Content-Type, Accept',
+            ]);
+        }
+
+        $contentType = (strtolower($cleanExt) === 'mkv') ? 'video/x-matroska' : 'video/mp4';
+
+        return $this->proxyStream($targetUrl, $contentType, $request, (string) $stream_id, 'movie', $subscriber);
+    }
+
+    /**
+     * Series Episode Stream Route (/series/{username}/{password}/{stream_id}.{ext})
+     */
+    public function streamSeries(Request $request, $username, $password, $stream_id, $ext = 'mp4')
+    {
+        $subscriber = $this->authenticateSubscriber($username, $password);
+
+        if (! $subscriber) {
+            return response("Unauthorized stream access\n", 403);
+        }
+
+        $item = ContentItem::find($stream_id);
+        $itemUrl = $item ? (! empty($item->stream_url) ? $item->stream_url : $item->source) : null;
+        if ($itemUrl && (str_starts_with($itemUrl, 'http://') || str_starts_with($itemUrl, 'https://'))) {
+            $targetUrl = $itemUrl;
+        } else {
+            $config = $this->getUpstreamConfig();
+            $cleanExt = ltrim($ext ?: 'mp4', '.');
+            $targetUrl = "{$config['host']}/series/{$config['username']}/{$config['password']}/{$stream_id}.{$cleanExt}";
+        }
+
+        if ($request->query('redirect') === '1') {
+            return redirect()->away($targetUrl, 302, [
+                'Access-Control-Allow-Origin' => '*',
+                'Access-Control-Allow-Headers' => 'Range, Origin, Content-Type, Accept',
+            ]);
+        }
+
+        $contentType = (strtolower($ext) === 'mkv') ? 'video/x-matroska' : 'video/mp4';
+
+        return $this->proxyStream($targetUrl, $contentType, $request, (string) $stream_id, 'movie', $subscriber);
+    }
+
+    /**
+     * Timeshift / Catchup Stream Route (/timeshift/{username}/{password}/{duration}/{start}/{stream_id}.{ext})
+     */
+    public function streamTimeshift(Request $request, $username, $password, $duration, $start, $stream_id, $ext = 'ts')
+    {
+        $subscriber = $this->authenticateSubscriber($username, $password);
+
+        if (! $subscriber) {
+            return response("Unauthorized stream access\n", 403);
+        }
+
+        $config = $this->getUpstreamConfig();
+        $cleanExt = ltrim($ext ?: 'ts', '.');
+        $targetUrl = "{$config['host']}/timeshift/{$config['username']}/{$config['password']}/{$duration}/{$start}/{$stream_id}.{$cleanExt}";
+
+        if ($request->query('redirect') === '1') {
+            return redirect()->away($targetUrl, 302, [
+                'Access-Control-Allow-Origin' => '*',
+                'Access-Control-Allow-Headers' => 'Range, Origin, Content-Type, Accept',
+            ]);
+        }
+
+        $contentType = (strtolower($cleanExt) === 'm3u8') ? 'application/x-mpegURL' : 'video/mp2t';
+
+        return $this->proxyStream($targetUrl, $contentType, $request, (string) $stream_id, 'movie');
+    }
+
+    /**
+     * Legacy Timeshift Entrypoint (/streaming/timeshift.php or /timeshift.php)
+     */
+    public function streamTimeshiftPhp(Request $request)
+    {
+        $username = $request->query('username', $request->input('username'));
+        $password = $request->query('password', $request->input('password'));
+        $stream_id = $request->query('stream', $request->input('stream'));
+        $duration = $request->query('duration', $request->input('duration', 60));
+        $start = $request->query('start', $request->input('start', ''));
+
+        $subscriber = $this->authenticateSubscriber($username, $password);
+
+        if (! $subscriber) {
+            return response("Unauthorized stream access\n", 403);
+        }
+
+        $config = $this->getUpstreamConfig();
+        $targetUrl = "{$config['host']}/streaming/timeshift.php?".http_build_query([
+            'username' => $config['username'],
+            'password' => $config['password'],
+            'stream' => $stream_id,
+            'duration' => $duration,
+            'start' => $start,
+        ]);
+
+        if ($request->query('redirect') === '1') {
+            return redirect()->away($targetUrl, 302, [
+                'Access-Control-Allow-Origin' => '*',
+                'Access-Control-Allow-Headers' => 'Range, Origin, Content-Type, Accept',
+            ]);
+        }
+
+        return $this->proxyStream($targetUrl, 'video/mp2t', $request);
+    }
+
+    /**
+     * XMLTV EPG Generator (/xmltv.php)
+     */
+    public function xmltv(Request $request)
+    {
+        $app = app();
+        if ($request && $app) {
+            try {
+                $app->instance('request', $request);
+            } catch (\Throwable $e) {
+            }
+        }
+
+        $username = $request->query('username', $request->input('username'));
+        $password = $request->query('password', $request->input('password'));
+
+        $subscriber = $this->authenticateSubscriber($username, $password);
+
+        if (! $subscriber) {
+            return response('<?xml version="1.0" encoding="UTF-8"?><tv></tv>', 200, [
+                'Content-Type' => 'text/xml',
+            ]);
+        }
+
+        $schedules = EpgSchedule::where('status', 'active')->get();
+
+        $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+        $xml .= "<tv generator-info-name=\"XTREME CABLE EPG\">\n";
+
+        $channels = ContentItem::where('status', 'active')->get();
+        foreach ($channels as $chan) {
+            $xml .= "  <channel id=\"{$chan->id}\">\n";
+            $xml .= '    <display-name>'.htmlspecialchars($chan->name)."</display-name>\n";
+            $xml .= "  </channel>\n";
+        }
+
+        if ($schedules->isEmpty()) {
+            $now = time();
+            $slot = 2 * 3600;
+            $startSlot = floor($now / $slot) * $slot;
+            foreach ($channels as $chan) {
+                for ($i = 0; $i < 12; $i++) {
+                    $slotStart = $startSlot + ($i * $slot);
+                    $slotEnd = $slotStart + $slot;
+                    $start = date('YmdHis O', $slotStart);
+                    $stop = date('YmdHis O', $slotEnd);
+                    $timeStr = date('g:i A', $slotStart).' - '.date('g:i A', $slotEnd);
+                    $title = htmlspecialchars("{$chan->name} Live ({$timeStr})");
+                    $xml .= "  <programme start=\"{$start}\" stop=\"{$stop}\" channel=\"{$chan->id}\">\n";
+                    $xml .= "    <title lang=\"en\">{$title}</title>\n";
+                    $xml .= "  </programme>\n";
+                }
+            }
+        } else {
+            foreach ($schedules as $prog) {
+                $start = date('YmdHis O', strtotime($prog->starts_at));
+                $stop = date('YmdHis O', strtotime($prog->ends_at));
+                $xml .= "  <programme start=\"{$start}\" stop=\"{$stop}\" channel=\"{$prog->channel_name}\">\n";
+                $xml .= '    <title lang="en">'.htmlspecialchars($prog->program_name)."</title>\n";
+                $xml .= "  </programme>\n";
+            }
+        }
+
+        $xml .= '</tv>';
+
+        return response($xml, 200, [
+            'Content-Type' => 'text/xml',
+        ]);
+    }
+}
