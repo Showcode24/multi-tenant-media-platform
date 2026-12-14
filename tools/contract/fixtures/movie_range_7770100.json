@@ -1,0 +1,8 @@
+{
+ "accept-ranges": "bytes",
+ "body_length": 1024,
+ "body_sha256": "29e387d56316899de2b4c8172407fb3abd5b0f0f1ec5b362adc1b09cff606bab",
+ "content-range": "bytes 100-1123/1048576",
+ "content_type": "video/mp4",
+ "status": 206
+}

@@ -1,0 +1,9 @@
+{
+ "content_type": "text/plain",
+ "status": 200,
+ "text": [
+  "#EXTM3U url-tvg=\"http://{app}/xmltv.php?username=viewer&password=viewerpw\"",
+  "#EXTINF:-1 tvg-id=\"1900000001\" tvg-name=\"Local Channel\" group-title=\"Local\" catchup=\"default\" catchup-days=\"7\",Local Channel",
+  "http://{app}/live/viewer/viewerpw/1900000001.ts"
+ ]
+}

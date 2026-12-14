@@ -1,0 +1,16 @@
+{
+ "info": {
+  "name": "Primary Only",
+  "plot": "Fixture plot.",
+  "releasedate": "2019-01-01",
+  "duration_secs": 120,
+  "duration": "00:02:00"
+ },
+ "movie_data": {
+  "stream_id": 7770100,
+  "name": "Primary Only (2019)",
+  "added": "1700000000",
+  "category_id": "1",
+  "container_extension": "mp4"
+ }
+}

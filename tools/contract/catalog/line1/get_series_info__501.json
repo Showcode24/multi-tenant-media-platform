@@ -1,0 +1,22 @@
+{
+ "seasons": [],
+ "info": {
+  "name": "Fixture Series",
+  "plot": "Fixture.",
+  "category_id": "7"
+ },
+ "episodes": {
+  "1": [
+   {
+    "id": "6001",
+    "episode_num": 1,
+    "title": "Fixture Series - S01E01",
+    "container_extension": "mkv",
+    "season": 1,
+    "info": {
+     "duration_secs": 60
+    }
+   }
+  ]
+ }
+}

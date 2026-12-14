@@ -36,8 +36,23 @@ FAST = {}
 for sid in ("7770100", "7770200", "7770300", "7770400"):
     MEDIA["666" + sid[3:]] = MEDIA[sid]; EXT["666" + sid[3:]] = EXT[sid]; FAST["666" + sid[3:]] = True
 CONTROL = sys.argv[7] if len(sys.argv) > 7 and sys.argv[7] not in ("", "-") else None
-# Optional: directory with get_vod_streams.json / get_live_streams.json served as this provider's catalogue.
+# Optional catalogue directory: <action>.json answers that player_api action (e.g. get_vod_streams.json,
+# get_live_categories.json). <action>__<id>.json answers it for one item, where <id> is vod_id, series_id or stream_id
+# (e.g. get_vod_info__7770100.json); a per-category file <action>__cat<category_id>.json answers a category filter.
 CATALOG_DIR = sys.argv[8] if len(sys.argv) > 8 else None
+
+
+def catalog_file(action, q):
+    keys = [q.get(k, [""])[0] for k in ("vod_id", "series_id", "stream_id")]
+    names = [action + "__" + k for k in keys if re.fullmatch(r"\d+", k or "")]
+    cat = q.get("category_id", [""])[0]
+    if re.fullmatch(r"\d+", cat):
+        names.append(action + "__cat" + cat)
+    for name in names + [action]:
+        path = os.path.join(CATALOG_DIR, name + ".json")
+        if os.path.exists(path):
+            return path
+    return None
 
 
 def take_fault(sid):
@@ -236,8 +251,8 @@ async def handle(reader, writer):
                 # Account info (used by provider health checks): an active account with this fake's limit.
                 body = json.dumps({"user_info": {"auth": 1, "status": "Active", "exp_date": str(int(time.time()) + 86400 * 30),
                                                  "max_connections": "1", "active_cons": str(STATE["open_stream"])}}).encode()
-            elif CATALOG_DIR and action in ("get_vod_streams", "get_live_streams") and os.path.exists(os.path.join(CATALOG_DIR, action + ".json")):
-                body = open(os.path.join(CATALOG_DIR, action + ".json"), "rb").read()
+            elif CATALOG_DIR and re.fullmatch(r"[a-z_]+", action) and catalog_file(action, q):
+                body = open(catalog_file(action, q), "rb").read()
             elif action == "get_vod_info":
                 vid = q.get("vod_id", [""])[0]
                 body = json.dumps({"info": {}, "movie_data": {"stream_id": vid, "container_extension": EXT.get(vid, "mp4")}}).encode()

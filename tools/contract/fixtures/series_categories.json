@@ -1,0 +1,11 @@
+{
+ "content_type": "application/json",
+ "json": [
+  {
+   "category_id": "7",
+   "category_name": "Drama",
+   "parent_id": 0
+  }
+ ],
+ "status": 200
+}

@@ -1,0 +1,6 @@
+# Reviewed false positives (2026-12-14): dummy passwords in AuthTest's change-password tests and a
+# documentation example of what not to commit. Fingerprints are commit:file:rule:line (no secret values).
+b69652e4f9e097add4171593d91211cce34138b3:.agents/skills/laravel-best-practices/rules/config.md:generic-api-key:33
+b69652e4f9e097add4171593d91211cce34138b3:tests/Feature/AuthTest.php:generic-api-key:169
+b69652e4f9e097add4171593d91211cce34138b3:tests/Feature/AuthTest.php:generic-api-key:170
+b69652e4f9e097add4171593d91211cce34138b3:tests/Feature/AuthTest.php:generic-api-key:186

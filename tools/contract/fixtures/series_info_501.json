@@ -1,0 +1,26 @@
+{
+ "content_type": "application/json",
+ "json": {
+  "episodes": {
+   "1": [
+    {
+     "container_extension": "mkv",
+     "episode_num": 1,
+     "id": "6001",
+     "info": {
+      "duration_secs": 60
+     },
+     "season": 1,
+     "title": "Fixture Series - S01E01"
+    }
+   ]
+  },
+  "info": {
+   "category_id": "7",
+   "name": "Fixture Series",
+   "plot": "Fixture."
+  },
+  "seasons": []
+ },
+ "status": 200
+}

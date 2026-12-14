@@ -1,4 +1,16 @@
 <?php
+if (! function_exists('legacy_env')) {
+    // Credentials live in .env.legacy-credentials (git-ignored; the app never loads it).
+    function legacy_env(string $name): string
+    {
+        foreach (@file(__DIR__.'/.env.legacy-credentials', FILE_IGNORE_NEW_LINES) ?: [] as $line) {
+            if (str_starts_with($line, $name.'=')) {
+                return trim(substr($line, strlen($name) + 1), "\"'");
+            }
+        }
+        throw new RuntimeException($name.' missing from .env.legacy-credentials');
+    }
+}
 
 use App\Http\Controllers\AuthController;
 use Illuminate\Contracts\Console\Kernel;
@@ -11,8 +23,8 @@ $kernel->bootstrap();
 
 try {
     $request = Request::create('/api/login', 'POST', [
-        'username' => 'Arthur',
-        'password' => 'Junior77*',
+        'username' => legacy_env('LEGACY_TEST_LOGIN_USERNAME'),
+        'password' => legacy_env('LEGACY_TEST_LOGIN_PASSWORD'),
     ]);
     $controller = new AuthController;
     $response = $controller->login($request);
