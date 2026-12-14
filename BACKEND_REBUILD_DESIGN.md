@@ -323,7 +323,7 @@ The behaviour of `feature/provider-lines` is the starting point. It is implement
 | Transport | HTTPS for players and the admin. Provider traffic stays HTTP if the provider offers nothing else (P9): documented, and HTTPS used when the provider supports it (a line setting). |
 | URLs with credentials | Unavoidable for Xtream clients. Scrubbed in every log layer (§9). No redirects to providers. The HLS origin is hidden behind signed tokens (§6.4). |
 | Isolation | Resellers see only their own data. Infrastructure endpoints are master-only. Automated tests call every endpoint as a reseller and as an anonymous user. |
-| Secrets in the repository | This repository is kept (D6). Tracked scripts contained hosting and VPS credentials and seed passwords (audit). They are moved into an untracked, unused env file (`.env.legacy-credentials`, git-ignored), and secret scanning runs in CI. **Moving them does not remove them from git history or from GitHub**, so **before any launch** rotate every credential that appeared in the repository or scripts, delete the Account 1 `.env` backup, and rotate the provider credentials (open item from Phase 2D). |
+| Secrets in the repository | This repository is kept (D6). Local, git-ignored deploy and debug scripts held hosting, FTP, VPS and database credentials and seed passwords in plain text; one tracked file (`test_login.php`) held a test admin login. All of them now read from an unused, git-ignored env file (`.env.legacy-credentials`), and secret scanning runs in CI. A check of the full git history (2026-12-14) found none of those values in any commit, so no history rewrite is needed. **Before any launch**, rotate them anyway (they sat in plain text on developer machines and may have been uploaded with the scripts), also delete the Account 1 `.env` backup, and rotate the provider credentials (open item from Phase 2D). |
 | Dependencies | Pinned. Vulnerability scan in CI. |
 
 ## 11. Deployment and capacity
@@ -416,7 +416,7 @@ New scenarios:
 | D3 | Database | — | **Decided: MySQL** (2026-12-14). All migrations are tested on MySQL; the current suite already runs on MySQL 9.7.4. |
 | D4 | Which provider accounts, and their limits | — | Operations decision; not decided in code. Account 2 is not assumed to be the default. |
 | D5 | Catalogue matching | Name and year only / external IDs when available / manual mapping tools | External IDs first, then name and year, plus manual override |
-| D6 | Repository | — | **Decided: keep this repository** (2026-12-14). Credentials in tracked files move to an untracked, unused env file. Git history still contains them, so they must be rotated; rewriting history is not planned. |
+| D6 | Repository | — | **Decided: keep this repository** (2026-12-14). Credentials in scripts move to an untracked, unused env file. The git history check found none of them in any commit; rotation is still required because they were stored in plain text. |
 
 ## 16. References (current repository)
 
