@@ -41,7 +41,8 @@ return [
         'host' => env('XTREAM_HOST'),
         'username' => env('XTREAM_USERNAME'),
         'password' => env('XTREAM_PASSWORD'),
-        // Last-resort provider (after XTREAM_* and an active Stream Source) and the HLS server.
+        // .env provider (XTREAM_* first, else XTREAM_DEFAULT_*): used only while no provider line is enabled.
+        // XTREAM_HLS_HOST: HLS segment origin when the playlist's own origin is unknown.
         'default_host' => env('XTREAM_DEFAULT_HOST'),
         'default_username' => env('XTREAM_DEFAULT_USERNAME'),
         'default_password' => env('XTREAM_DEFAULT_PASSWORD'),
