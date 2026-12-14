@@ -30,6 +30,8 @@ Thumbs.db
 *.zip
 *.tar.gz
 *.py
+# Test tooling in tools/ is committed (the root and scratch/ scripts stay ignored)
+!tools/**/*.py
 check_log.php
 create_zip.php
 db_test.php
