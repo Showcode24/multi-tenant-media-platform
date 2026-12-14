@@ -41,7 +41,7 @@ class AuditLogTest extends TestCase
         $this->assertSame('master', $entry->actor_type);
         $this->assertSame($admin->id, $entry->actor_id);
         $this->assertSame(['Subscriber', (string) $sub->id], [$entry->entity_type, $entry->entity_id]);
-        $this->assertSame(['from' => 'active', 'to' => 'paused'], $entry->fresh()->changes['status']);
+        $this->assertEquals(['from' => 'active', 'to' => 'paused'], $entry->fresh()->changes['status'], 'MySQL JSON may reorder keys');
         $this->assertSame(AuditLogger::REDACTED, $entry->fresh()->changes['raw_password']);
         $this->assertStringNotContainsString('p2', json_encode($entry->fresh()->changes));
     }
