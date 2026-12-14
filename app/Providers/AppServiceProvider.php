@@ -11,7 +11,8 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        //
+        // Provider lines are resolved once per request (or queue job / command).
+        $this->app->scoped(\App\Services\Providers\ProviderRegistry::class);
     }
 
     /**

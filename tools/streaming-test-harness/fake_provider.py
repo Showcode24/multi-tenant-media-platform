@@ -2,7 +2,7 @@
 records every TCP connection (accept / request / response / first byte / close) on time.perf_counter_ns() (on
 Windows the QueryPerformanceCounter, the same clock as PHP hrtime()), and simulates failures by stream id.
 
-Usage: fake_provider.py <port> <media_dir> <events.jsonl> <user> <pass> [rate_bytes_per_s]
+Usage: fake_provider.py <port> <media_dir> <events.jsonl> <user> <pass> [rate_bytes_per_s] [control.json|-] [catalog_dir]
 
 Stream ids:
   7770100 mp4 | 7770200 mkv | 7770300 avi (MJPEG AVI) | 7770400 Matroska bytes under an .avi name ("AVI-labelled")
@@ -35,7 +35,9 @@ EXT = {"7770100": "mp4", "7770200": "mkv", "7770300": "avi", "7770400": "avi", "
 FAST = {}
 for sid in ("7770100", "7770200", "7770300", "7770400"):
     MEDIA["666" + sid[3:]] = MEDIA[sid]; EXT["666" + sid[3:]] = EXT[sid]; FAST["666" + sid[3:]] = True
-CONTROL = sys.argv[7] if len(sys.argv) > 7 else None
+CONTROL = sys.argv[7] if len(sys.argv) > 7 and sys.argv[7] not in ("", "-") else None
+# Optional: directory with get_vod_streams.json / get_live_streams.json served as this provider's catalogue.
+CATALOG_DIR = sys.argv[8] if len(sys.argv) > 8 else None
 
 
 def take_fault(sid):
@@ -230,6 +232,12 @@ async def handle(reader, writer):
             ev("up_request", cid=cid, cls="api", action=action, creds_ok=creds_ok, method=method)
             if not creds_ok:
                 body = b'{"user_info":{"auth":0}}'
+            elif action == "":
+                # Account info (used by provider health checks): an active account with this fake's limit.
+                body = json.dumps({"user_info": {"auth": 1, "status": "Active", "exp_date": str(int(time.time()) + 86400 * 30),
+                                                 "max_connections": "1", "active_cons": str(STATE["open_stream"])}}).encode()
+            elif CATALOG_DIR and action in ("get_vod_streams", "get_live_streams") and os.path.exists(os.path.join(CATALOG_DIR, action + ".json")):
+                body = open(os.path.join(CATALOG_DIR, action + ".json"), "rb").read()
             elif action == "get_vod_info":
                 vid = q.get("vod_id", [""])[0]
                 body = json.dumps({"info": {}, "movie_data": {"stream_id": vid, "container_extension": EXT.get(vid, "mp4")}}).encode()

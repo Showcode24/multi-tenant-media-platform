@@ -12,6 +12,7 @@ use App\Models\CreditTransaction;
 use App\Models\EpgSchedule;
 use App\Models\Package;
 use App\Models\Reseller;
+use App\Models\ProviderLine;
 use App\Models\Server;
 use App\Models\StreamSource;
 use App\Models\Subscriber;
@@ -21,6 +22,9 @@ use Illuminate\Http\Request;
 
 class DashboardController extends Controller
 {
+    /** Activity entity types that describe provider infrastructure (never shown to resellers). */
+    private const INFRASTRUCTURE_ENTITIES = ['server', 'source', 'provider_line'];
+
     public function health()
     {
         return response()->json([
@@ -169,13 +173,15 @@ class DashboardController extends Controller
             $availableCredits = $currentReseller ? $currentReseller->credits : 0;
             $liveChannels = ContentItem::where('content_type', 'live_tv')->where('status', 'active')->count();
             $resellerAccounts = 0;
-            $operationalServers = Server::where('status', 'operational')->count();
-            $totalServers = Server::count();
-            $activeSources = StreamSource::where('status', 'active')->count();
+            // Infrastructure counts are for master operators only.
+            $operationalServers = 0;
+            $totalServers = 0;
+            $activeSources = 0;
             $resellers = collect();
-            $content = ContentItem::orderBy('created_at', 'desc')->get();
-            $servers = Server::orderBy('created_at', 'desc')->get();
-            $sources = StreamSource::orderBy('created_at', 'desc')->get();
+            // Resellers never receive provider infrastructure or upstream URLs (they can carry credentials).
+            $content = ContentItem::orderBy('created_at', 'desc')->get()->makeHidden(['stream_url', 'streamUrl', 'source']);
+            $servers = collect();
+            $sources = collect();
             $categories = ContentCategory::orderBy('created_at', 'desc')->get();
             $epg = EpgSchedule::orderBy('starts_at', 'asc')->get();
             $integrations = collect();
@@ -190,8 +196,15 @@ class DashboardController extends Controller
             $availableCredits = $issued - $used;
             $liveChannels = ContentItem::where('content_type', 'live_tv')->where('status', 'active')->count();
             $resellerAccounts = Reseller::where('status', 'active')->count();
-            $operationalServers = Server::where('status', 'operational')->count();
-            $totalServers = Server::count();
+            // Health comes from real provider-line checks; the legacy Server rows (statuses typed by hand)
+            // are only used while no provider line exists.
+            if (ProviderLine::where('enabled', true)->exists()) {
+                $operationalServers = ProviderLine::where('enabled', true)->where('health_status', ProviderLine::HEALTH_HEALTHY)->count();
+                $totalServers = ProviderLine::where('enabled', true)->count();
+            } else {
+                $operationalServers = Server::where('status', 'operational')->count();
+                $totalServers = Server::count();
+            }
             $activeSources = StreamSource::where('status', 'active')->count();
             $groups = UserGroup::withCount('subscribers as member_count')->orderBy('created_at', 'desc')->get();
             $packages = Package::orderBy('created_at', 'desc')->get();
@@ -206,7 +219,11 @@ class DashboardController extends Controller
             $supportRequests = SupportRequest::orderBy('created_at', 'desc')->limit(10)->get();
         }
 
-        $activity = ActivityLog::orderBy('created_at', 'desc')->limit(50)->get();
+        $activityQuery = ActivityLog::orderBy('created_at', 'desc');
+        if ($resellerId) {
+            $activityQuery->where(fn ($q) => $q->whereNull('entity_type')->orWhereNotIn('entity_type', self::INFRASTRUCTURE_ENTITIES));
+        }
+        $activity = $activityQuery->limit(50)->get();
 
         // Simplify activity trend for now
         $activityTrend = [];
@@ -245,6 +262,10 @@ class DashboardController extends Controller
     public function activity(Request $request)
     {
         $query = ActivityLog::query();
+        if ($request->session()->get('reseller_id')) {
+            // Provider infrastructure events are for master operators only.
+            $query->where(fn ($q) => $q->whereNull('entity_type')->orWhereNotIn('entity_type', self::INFRASTRUCTURE_ENTITIES));
+        }
 
         $scope = in_array($request->scope, ['user', 'reseller', 'stream', 'all']) ? $request->scope : 'all';
         if ($scope === 'user') {

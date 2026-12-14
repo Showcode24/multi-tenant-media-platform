@@ -124,7 +124,9 @@ class StreamAdmissionTest extends TestCase
         $w1 = $this->worker();
         $w2 = $this->worker();
         $w1->enter('t1', 's_1', 's_1|p');
-        @unlink($this->dir.DIRECTORY_SEPARATOR.'account.holder.json');
+        foreach (glob($this->dir.DIRECTORY_SEPARATOR.'account.holder*.json') as $f) {
+            @unlink($f); // holder records are per slot since the multi-slot gate
+        }
         $this->assertSame(StreamAdmission::REFUSED, $w2->enter('t2', 's_1', 's_1|p'));
     }
 

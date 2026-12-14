@@ -6,7 +6,6 @@ use App\Models\ContentCategory;
 use App\Models\ContentItem;
 use App\Models\EpgSchedule;
 use App\Models\Reseller;
-use App\Models\StreamSource;
 use App\Models\Subscriber;
 use App\Models\UserGroup;
 use Illuminate\Database\DatabaseServiceProvider;
@@ -15,6 +14,11 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
+use App\Services\Providers\CatalogueService;
+use App\Services\Providers\ProviderEndpoint;
+use App\Services\Providers\ProviderRegistry;
+use App\Services\Providers\ProviderSelector;
+use App\Services\Providers\StreamSessionRecorder;
 use App\Services\Streaming\GateTrace;
 use App\Services\Streaming\RangeResolver;
 use App\Services\Streaming\StreamAdmission;
@@ -121,89 +125,76 @@ class XtreamCodeController extends Controller
     }
 
     /**
-     * Get upstream Xtream provider connection details.
+     * The legacy provider from .env: XTREAM_* (all three set), else XTREAM_DEFAULT_*.
+     * Stream Sources are no longer read here: the old query named a column that does not exist (it failed on
+     * MySQL and was silently skipped). Provider accounts live in provider_lines; when any line is enabled the
+     * .env provider is not used for streaming or catalogues.
      */
     private function getUpstreamConfig(): array
     {
-        // 1. Environment (XTREAM_HOST / XTREAM_USERNAME / XTREAM_PASSWORD), only when all three are set.
-        $envHost = trim((string) config('services.xtream.host'));
-        $envUser = trim((string) config('services.xtream.username'));
-        $envPass = (string) config('services.xtream.password');
-        if ($envHost !== '' && $envUser !== '' && $envPass !== '') {
-            if (! preg_match('#^https?://#i', $envHost)) {
-                $envHost = 'http://'.$envHost;
-            }
+        return ProviderRegistry::legacyConfig();
+    }
 
-            return [
-                'host' => rtrim($envHost, '/'),
-                'username' => $envUser,
-                'password' => $envPass,
-            ];
+    /**
+     * The provider whose catalogue (categories, IDs, info) is served to apps: the primary enabled provider
+     * line, else the .env provider.
+     */
+    protected function catalogueConfig(): array
+    {
+        $primary = $this->providers()->primary();
+
+        return $primary ? $primary->config() : $this->getUpstreamConfig();
+    }
+
+    /** Cache scope of the provider whose catalogue is currently served. */
+    public function catalogueCacheScope(): string
+    {
+        return self::providerCacheScope($this->catalogueConfig());
+    }
+
+    /**
+     * Short non-reversible scope for cache keys and file names: hash of provider host + username.
+     */
+    public static function providerCacheScope(array $config): string
+    {
+        $host = strtolower(rtrim((string) ($config['host'] ?? ''), '/'));
+
+        return substr(hash('sha256', $host."\n".(string) ($config['username'] ?? '')), 0, 12);
+    }
+
+    /**
+     * Local content items are published under this offset so their IDs can never be confused with
+     * provider stream IDs (fix for the ID collision, audit B-06). Below 2^31 for 32-bit app clients.
+     */
+    public const LOCAL_ID_OFFSET = 1900000000;
+
+    public static function localPublicId(int $contentItemId): int
+    {
+        return self::LOCAL_ID_OFFSET + $contentItemId;
+    }
+
+    /** The local ContentItem for a published local ID, or null for anything else (provider IDs). */
+    protected function localItemForPublicId($streamId): ?ContentItem
+    {
+        $id = trim((string) $streamId);
+        if (! ctype_digit($id) || (int) $id <= self::LOCAL_ID_OFFSET) {
+            return null;
         }
 
-        // 2. Active Stream Source, else 3. fallback from XTREAM_DEFAULT_* in .env (empty if unset).
-        $host = (string) config('services.xtream.default_host', '');
-        $user = (string) config('services.xtream.default_username', '');
-        $pass = (string) config('services.xtream.default_password', '');
-
-        try {
-            $source = StreamSource::where('status', 'active')
-                ->where(function ($q) {
-                    $q->where('url', 'like', 'http://%')
-                        ->orWhere('url', 'like', 'https://%');
-                })
-                ->where('url', 'not like', '%xtremetelevisiontv.com%')
-                ->where(function ($q) {
-                    $q->where('url', 'like', '%username=%')
-                        ->orWhereNotNull('username');
-                })
-                ->orderBy('id', 'desc')
-                ->first();
-
-            if ($source && ! empty($source->url)) {
-                $rawUrl = trim($source->url);
-                $parsed = parse_url($rawUrl);
-                if (! empty($parsed['host'])) {
-                    $scheme = $parsed['scheme'] ?? 'http';
-                    $port = ! empty($parsed['port']) ? ':'.$parsed['port'] : '';
-                    $host = "{$scheme}://{$parsed['host']}{$port}";
-                }
-
-                if (! empty($parsed['query'])) {
-                    parse_str($parsed['query'], $queryParams);
-                    if (! empty($queryParams['username'])) {
-                        $user = $queryParams['username'];
-                    }
-                    if (! empty($queryParams['password'])) {
-                        $pass = $queryParams['password'];
-                    }
-                }
-
-                if (! empty($source->username)) {
-                    $user = $source->username;
-                }
-                if (! empty($source->password)) {
-                    $pass = $source->password;
-                }
-            }
-        } catch (\Throwable $e) {
-            // Use defaults if DB lookup fails
-        }
-
-        return [
-            'host' => rtrim($host, '/'),
-            'username' => $user,
-            'password' => $pass,
-        ];
+        return ContentItem::find((int) $id - self::LOCAL_ID_OFFSET);
     }
 
     /**
      * Fetch and cache JSON from upstream Xtream provider.
      */
-    private function fetchUpstream(string $action, array $params = [], int $cacheSeconds = 1800)
+    private function fetchUpstream(string $action, array $params = [], int $cacheSeconds = 1800, ?array $config = null)
     {
-        $config = $this->getUpstreamConfig();
-        $cacheKey = 'xtream_'.$action.'_'.md5(serialize($params));
+        $config ??= $this->catalogueConfig();
+        if (($config['host'] ?? '') === '') {
+            return null;
+        }
+        // Scoped to the provider account: a catalogue fetched from provider A is never served as provider B's.
+        $cacheKey = 'xtream_'.self::providerCacheScope($config).'_'.$action.'_'.md5(serialize($params));
 
         return Cache::remember($cacheKey, $cacheSeconds, function () use ($config, $action, $params) {
             $queryParams = array_merge([
@@ -238,10 +229,13 @@ class XtreamCodeController extends Controller
     /**
      * Fetch raw JSON string from upstream Xtream provider without memory-heavy decoding.
      */
-    private function fetchUpstreamRaw(string $action, array $params = [], int $cacheSeconds = 1800): ?string
+    private function fetchUpstreamRaw(string $action, array $params = [], int $cacheSeconds = 1800, ?array $config = null): ?string
     {
-        $config = $this->getUpstreamConfig();
-        $cacheFile = storage_path('framework/cache/xtream_'.$action.'_'.md5(serialize($params)).'.json');
+        $config ??= $this->catalogueConfig();
+        if (($config['host'] ?? '') === '') {
+            return null;
+        }
+        $cacheFile = storage_path('framework/cache/xtream_'.self::providerCacheScope($config).'_'.$action.'_'.md5(serialize($params)).'.json');
 
         if (file_exists($cacheFile) && (time() - filemtime($cacheFile)) < $cacheSeconds) {
             $content = file_get_contents($cacheFile);
@@ -432,6 +426,7 @@ class XtreamCodeController extends Controller
             // Action 2: Live Categories
             if ($action === 'get_live_categories') {
                 $categories = $this->fetchUpstream('get_live_categories', [], 3600);
+                $categories = $this->withSyntheticCategory('live', $categories);
 
                 if (! is_array($categories) || empty($categories)) {
                     $categories = ContentCategory::all()->map(function ($cat) {
@@ -464,7 +459,9 @@ class XtreamCodeController extends Controller
                     $params['category_id'] = $catId;
                 }
 
-                $streams = $this->fetchUpstream('get_live_streams', $params, 1800);
+                $streams = $this->catalogue()->active('live')
+                    ? json_decode((string) file_get_contents($this->catalogue()->listingFile('live', $params['category_id'] ?? null)), true)
+                    : $this->fetchUpstream('get_live_streams', $params, 1800);
 
                 if (! is_array($streams) || empty($streams)) {
                     $query = ContentItem::where('status', 'active')->where(function ($q) {
@@ -481,14 +478,14 @@ class XtreamCodeController extends Controller
                             'num' => $idx + 1,
                             'name' => $item->name,
                             'stream_type' => 'live',
-                            'stream_id' => $item->id,
+                            'stream_id' => self::localPublicId((int) $item->id),
                             'stream_icon' => $item->logo_url ?: "{$scheme}://{$host}/build/assets/logo-B_Ap3gNk.png",
                             'epg_channel_id' => $item->name,
                             'added' => (string) strtotime($item->created_at),
                             'category_id' => (string) ($item->category ?: '1'),
                             'custom_sid' => '',
                             'tv_archive' => 1,
-                            'direct_source' => (! empty($item->stream_url) ? $item->stream_url : $item->source) ?? '',
+                            'direct_source' => '', // never publish a local item's upstream URL (it may carry credentials)
                             'tv_archive_duration' => 7,
                         ];
                     })->values()->all();
@@ -513,6 +510,7 @@ class XtreamCodeController extends Controller
             // Action 4: VOD Categories
             if ($action === 'get_vod_categories') {
                 $categories = $this->fetchUpstream('get_vod_categories', [], 3600);
+                $categories = $this->withSyntheticCategory('movie', $categories);
 
                 if (! is_array($categories) || empty($categories)) {
                     $categories = ContentCategory::all()->map(function ($cat) {
@@ -535,7 +533,9 @@ class XtreamCodeController extends Controller
                     $params['category_id'] = $catId;
                 }
 
-                $raw = $this->fetchUpstreamRaw('get_vod_streams', $params, 1800);
+                $raw = $this->catalogue()->active('movie')
+                    ? (string) file_get_contents($this->catalogue()->listingFile('movie', $params['category_id'] ?? null))
+                    : $this->fetchUpstreamRaw('get_vod_streams', $params, 1800);
                 if ($raw !== null) {
                     return $this->providerCatalogResponse($raw);
                 }
@@ -550,14 +550,14 @@ class XtreamCodeController extends Controller
                         'num' => $idx + 1,
                         'name' => $item->name,
                         'stream_type' => 'movie',
-                        'stream_id' => $item->id,
+                        'stream_id' => self::localPublicId((int) $item->id),
                         'stream_icon' => $item->logo_url ?? '',
                         'rating' => '5.0',
                         'added' => (string) strtotime($item->created_at),
                         'category_id' => (string) ($item->category ?: '1'),
                         'container_extension' => 'mp4',
                         'custom_sid' => '',
-                        'direct_source' => (! empty($item->stream_url) ? $item->stream_url : $item->source) ?? '',
+                        'direct_source' => '', // never publish a local item's upstream URL (it may carry credentials)
                     ];
                 })->values()->all();
 
@@ -567,7 +567,12 @@ class XtreamCodeController extends Controller
             // Action 6: VOD Info
             if ($action === 'get_vod_info') {
                 $vodId = $request->query('vod_id', $request->input('vod_id'));
-                $info = $this->fetchUpstream('get_vod_info', ['vod_id' => $vodId], 7200);
+                [$infoConfig, $providerVodId] = $this->providerRefFor('movie', (string) $vodId);
+                $info = $infoConfig ? $this->fetchUpstream('get_vod_info', ['vod_id' => $providerVodId], 7200, $infoConfig) : null;
+                if (is_array($info) && isset($info['movie_data']) && is_array($info['movie_data']) && $providerVodId !== (string) $vodId) {
+                    // The app keeps using the public ID.
+                    $info['movie_data']['stream_id'] = (int) $vodId;
+                }
 
                 return response()->json($this->withoutProviderDirectSource($info ?: []));
             }
@@ -611,7 +616,7 @@ class XtreamCodeController extends Controller
                     return [
                         'num' => $idx + 1,
                         'name' => $item->name,
-                        'series_id' => $item->id,
+                        'series_id' => self::localPublicId((int) $item->id),
                         'cover' => '',
                         'plot' => '',
                         'cast' => '',
@@ -637,11 +642,12 @@ class XtreamCodeController extends Controller
             // Action 10: EPG
             if ($action === 'get_short_epg') {
                 $streamId = $request->query('stream_id', $request->input('stream_id'));
-                $params = ['stream_id' => $streamId];
+                [$epgConfig, $providerSid] = $this->providerRefFor('live', (string) $streamId);
+                $params = ['stream_id' => $providerSid];
                 if ($request->filled('limit')) {
                     $params['limit'] = $request->query('limit', $request->input('limit'));
                 }
-                $epg = $this->fetchUpstream('get_short_epg', $params, 600);
+                $epg = $epgConfig ? $this->fetchUpstream('get_short_epg', $params, 600, $epgConfig) : null;
 
                 if (! is_array($epg) || empty($epg['epg_listings']) || isset($epg['error'])) {
                     $epg = $this->generateCatchupEpg($streamId, true);
@@ -652,8 +658,9 @@ class XtreamCodeController extends Controller
 
             if ($action === 'get_simple_data_table') {
                 $streamId = $request->query('stream_id', $request->input('stream_id'));
-                $params = ['stream_id' => $streamId];
-                $table = $this->fetchUpstream('get_simple_data_table', $params, 600);
+                [$epgConfig, $providerSid] = $this->providerRefFor('live', (string) $streamId);
+                $params = ['stream_id' => $providerSid];
+                $table = $epgConfig ? $this->fetchUpstream('get_simple_data_table', $params, 600, $epgConfig) : null;
 
                 if (! is_array($table) || empty($table['epg_listings']) || isset($table['error'])) {
                     $table = $this->generateCatchupEpg($streamId, false);
@@ -695,6 +702,80 @@ class XtreamCodeController extends Controller
         'get_series_categories', 'get_series', 'get_series_info',
         'get_short_epg', 'get_simple_data_table',
     ];
+
+    /** Adds the "more titles" category when the shared catalogue lists titles outside the primary's categories. */
+    private function withSyntheticCategory(string $kind, $categories)
+    {
+        try {
+            if (! is_array($categories) || empty($categories) || ! $this->catalogue()->active($kind)
+                || ! $this->catalogue()->needsSyntheticCategory($kind)) {
+                return $categories;
+            }
+        } catch (\Throwable $e) {
+            return $categories;
+        }
+        $categories[] = [
+            'category_id' => CatalogueService::syntheticCategoryId($kind),
+            'category_name' => CatalogueService::syntheticCategoryName($kind),
+            'parent_id' => 0,
+        ];
+
+        return $categories;
+    }
+
+    /**
+     * [provider config, provider stream ID] serving public ID $publicId of $kind (first candidate line),
+     * or [null, $publicId] when no provider carries it.
+     */
+    private function providerRefFor(string $kind, string $publicId): array
+    {
+        $c = $this->catalogue()->candidates($kind, $publicId)[0] ?? null;
+
+        return $c ? [$c['endpoint']->config(), (string) $c['providerStreamId']] : [null, $publicId];
+    }
+
+    /**
+     * One candidate per provider line that carries the title, built by $urlFor(endpoint, providerStreamId, knownExt).
+     */
+    private function providerCandidates(string $kind, string $publicId, callable $urlFor): array
+    {
+        $out = [];
+        foreach ($this->catalogue()->candidates($kind, $publicId) as $c) {
+            if ($c['endpoint']->host === '') {
+                continue;
+            }
+            $built = $urlFor($c['endpoint'], (string) $c['providerStreamId'], $c['ext'] ?? null);
+            $out[] = [
+                'url' => $built['url'],
+                'contentType' => $built['contentType'] ?? null,
+                'endpoint' => $c['endpoint'],
+                'providerStreamId' => (string) $c['providerStreamId'],
+            ];
+        }
+
+        return $out;
+    }
+
+    private function movieExtFor(string $providerStreamId, string $requestedExt, array $config, ?string $knownExt): string
+    {
+        $cached = $this->normalizeExtension(Cache::get($this->vodExtensionCacheKey($providerStreamId, $config)));
+        if ($cached) {
+            return $cached;
+        }
+        $known = $this->normalizeExtension($knownExt);
+
+        return $known ?? $this->getVodExtension($providerStreamId, $requestedExt, $config);
+    }
+
+    /** The URL a redirect would point to: the single URL, or the first candidate's. */
+    private function firstTargetUrl($target): ?string
+    {
+        if (is_string($target)) {
+            return $target;
+        }
+
+        return $target[0]['url'] ?? null;
+    }
 
     private function providerRedirectDisabled()
     {
@@ -745,19 +826,25 @@ class XtreamCodeController extends Controller
     private function withoutProviderSecrets($response, string $action)
     {
         try {
-            $config = $this->getUpstreamConfig();
+            $configs = $this->providers()->allConfigs();
             $redacted = 0;
 
             if ($response instanceof \Illuminate\Http\JsonResponse) {
-                $clean = $this->redactProviderSecrets($response->getData(true), $config, $redacted);
+                $clean = $response->getData(true);
+                foreach ($configs as $config) {
+                    $clean = $this->redactProviderSecrets($clean, $config, $redacted);
+                }
                 if ($redacted > 0) {
                     $response->setData($clean);
                 }
             } elseif ($response instanceof \Symfony\Component\HttpFoundation\Response) {
                 $content = $response->getContent();
-                if (is_string($content) && $this->containsProviderSecret($content, $config)) {
-                    $redacted = 1;
-                    $response = response()->json(['error' => 'Response withheld'], 502);
+                foreach ($configs as $config) {
+                    if (is_string($content) && $this->containsProviderSecret($content, $config)) {
+                        $redacted = 1;
+                        $response = response()->json(['error' => 'Response withheld'], 502);
+                        break;
+                    }
                 }
             }
 
@@ -884,13 +971,16 @@ class XtreamCodeController extends Controller
                         continue;
                     }
                     $categoryName = $item->category ?: 'General';
-                    $streamUrl = "{$baseUrl}/live/{$username}/{$password}/{$item->id}.{$ext}";
+                    $publicId = self::localPublicId((int) $item->id);
+                    $streamUrl = "{$baseUrl}/live/{$username}/{$password}/{$publicId}.{$ext}";
 
-                    $m3u .= "#EXTINF:-1 tvg-id=\"{$item->id}\" tvg-name=\"{$item->name}\" group-title=\"{$categoryName}\" catchup=\"default\" catchup-days=\"7\",{$item->name}\n";
+                    $m3u .= "#EXTINF:-1 tvg-id=\"{$publicId}\" tvg-name=\"{$item->name}\" group-title=\"{$categoryName}\" catchup=\"default\" catchup-days=\"7\",{$item->name}\n";
                     $m3u .= "{$streamUrl}\n";
                 }
             } else {
-                $upstreamStreams = $this->fetchUpstream('get_live_streams', [], 1800);
+                $upstreamStreams = $this->catalogue()->active('live')
+                    ? json_decode((string) file_get_contents($this->catalogue()->listingFile('live', null)), true)
+                    : $this->fetchUpstream('get_live_streams', [], 1800);
                 if (is_array($upstreamStreams)) {
                     foreach ($upstreamStreams as $st) {
                         $cid = (string) ($st['category_id'] ?? '');
@@ -946,48 +1036,37 @@ class XtreamCodeController extends Controller
     /**
      * Resolve the exact upstream container extension for a VOD stream ID.
      */
-    protected function getVodExtension($streamId, $requestedExt = 'mp4'): string
+    protected function getVodExtension($streamId, $requestedExt = 'mp4', ?array $config = null): string
     {
+        // $streamId is a PROVIDER stream ID of $config's provider. Local content items are never looked up
+        // here (they have their own published ID range, see LOCAL_ID_OFFSET).
         $streamId = trim((string) $streamId);
         $requested = $this->normalizeExtension($requestedExt) ?? 'mp4';
-
-        $item = ContentItem::find($streamId);
-        if ($item) {
-            $url = $item->stream_url ?: $item->source;
-            if (! empty($url)) {
-                $path = parse_url($url, PHP_URL_PATH);
-                if ($path) {
-                    $ext = pathinfo($path, PATHINFO_EXTENSION);
-                    if (! empty($ext)) {
-                        return strtolower($ext);
-                    }
-                }
-            }
-        }
+        $config ??= $this->catalogueConfig();
 
         if ($streamId === '') {
             return $requested;
         }
 
-        $cached = $this->normalizeExtension(Cache::get(self::VOD_EXT_CACHE_PREFIX.$streamId));
+        $cached = $this->normalizeExtension(Cache::get($this->vodExtensionCacheKey($streamId, $config)));
         if ($cached) {
             return $cached;
         }
 
-        // Exact-ID lookup in the cached provider catalog (never a prefix / neighbouring-entry match).
-        $ext = $this->findVodExtensionInCatalogCache($streamId);
+        // Exact-ID lookup in this provider's cached catalog (never a prefix / neighbouring-entry match).
+        $ext = $this->findVodExtensionInCatalogCache($streamId, $config);
         if ($ext) {
-            $this->rememberVodExtension($streamId, $ext);
+            $this->rememberVodExtension($streamId, $ext, $config);
 
             return $ext;
         }
 
         // Fast upstream lookup using get_vod_info
         try {
-            $info = $this->fetchUpstream('get_vod_info', ['vod_id' => $streamId], 86400 * 7);
+            $info = $this->fetchUpstream('get_vod_info', ['vod_id' => $streamId], 86400 * 7, $config);
             $ext = $this->normalizeExtension($info['movie_data']['container_extension'] ?? $info['info']['container_extension'] ?? null);
             if ($ext) {
-                $this->rememberVodExtension($streamId, $ext);
+                $this->rememberVodExtension($streamId, $ext, $config);
 
                 return $ext;
             }
@@ -1006,24 +1085,30 @@ class XtreamCodeController extends Controller
         return preg_match('/^[a-z0-9]{1,5}$/', $ext) ? $ext : null;
     }
 
-    private function rememberVodExtension(string $streamId, string $ext): void
+    private function vodExtensionCacheKey(string $streamId, ?array $config): string
     {
-        Cache::put(self::VOD_EXT_CACHE_PREFIX.$streamId, $ext, self::VOD_EXT_CACHE_SECONDS);
+        return self::VOD_EXT_CACHE_PREFIX.self::providerCacheScope($config ?? $this->catalogueConfig()).'_'.$streamId;
     }
 
-    private function forgetVodExtension(string $streamId): void
+    private function rememberVodExtension(string $streamId, string $ext, ?array $config = null): void
     {
-        Cache::forget(self::VOD_EXT_CACHE_PREFIX.$streamId);
+        Cache::put($this->vodExtensionCacheKey($streamId, $config), $ext, self::VOD_EXT_CACHE_SECONDS);
+    }
+
+    private function forgetVodExtension(string $streamId, ?array $config = null): void
+    {
+        Cache::forget($this->vodExtensionCacheKey($streamId, $config));
     }
 
     /**
-     * Find the container_extension of exactly this stream_id in the cached get_vod_streams files.
+     * Find the container_extension of exactly this stream_id in the provider's cached get_vod_streams files.
      * Only the JSON object that owns the matching "stream_id" is read, so a similar ID (prefix)
      * or a neighbouring movie can never supply the extension.
      */
-    private function findVodExtensionInCatalogCache(string $streamId): ?string
+    private function findVodExtensionInCatalogCache(string $streamId, ?array $config = null): ?string
     {
-        $files = glob(storage_path('framework/cache/xtream_get_vod_streams_*.json')) ?: [];
+        $scope = self::providerCacheScope($config ?? $this->catalogueConfig());
+        $files = glob(storage_path('framework/cache/xtream_'.$scope.'_get_vod_streams_*.json')) ?: [];
         $idPattern = '/"stream_id"\s*:\s*"?'.preg_quote($streamId, '/').'"?\s*[,}]/';
 
         foreach ($files as $file) {
@@ -1098,16 +1183,24 @@ class XtreamCodeController extends Controller
      * the upstream connection is closed as soon as the viewer disconnects, and live streams are only
      * cut when the subscriber exceeds their own max_connections.
      *
-     * One-connection gate (Phase 2D): every upstream stream connection is opened only while this request
-     * holds the provider account's OS file lock (UpstreamConnectionGate). A newer request of the SAME
-     * player (subscriber + client fingerprint) supersedes the holder and, for movies/series with trusted
-     * metadata, gets its response headers early so the player closes its previous request; the new
-     * upstream connection opens only after the previous one is closed and the lock released. Any other
-     * viewer gets 503 + Retry-After while the slot is in use.
+     * $target is either one URL (a local content item or an HLS segment: its provider account is recognised
+     * from the credentials it carries) or a list of candidates, one per provider line that carries the title:
+     *   [['url' => ..., 'endpoint' => ProviderEndpoint|null, 'providerStreamId' => ..., 'contentType' => ...], ...]
+     *
+     * Connection gates (Phase 2D, per provider account since the multi-provider work): every upstream
+     * stream connection is opened only while this request holds one of that account's slots
+     * (UpstreamConnectionGate, as many slots as the account's connection limit). A newer request of the SAME
+     * player supersedes its previous stream and, for movies/series with trusted metadata, gets its headers
+     * early so the player closes its previous request; the new upstream connection opens only after the
+     * previous one is closed and its slot released. Anyone else is refused when the account is full.
+     *
+     * Failover: candidates are ordered by ProviderSelector. A line that is full or fails BEFORE the first
+     * byte reaches the player is released and the next line is tried (failover.max_candidates at most).
+     * Once headers or bytes went out, the provider is never switched.
      *
      * ($attempt is kept for signature compatibility; retries are handled internally.)
      */
-    protected function proxyStream(string $targetUrl, string $defaultContentType = 'video/mp2t', ?Request $request = null, ?string $streamId = null, ?string $contextType = null, $subscriber = null, int $attempt = 1, ?string $routeKind = null)
+    protected function proxyStream($target, string $defaultContentType = 'video/mp2t', ?Request $request = null, ?string $streamId = null, ?string $contextType = null, $subscriber = null, int $attempt = 1, ?string $routeKind = null)
     {
         $rangeHeader = null;
         if ($request) {
@@ -1132,20 +1225,34 @@ class XtreamCodeController extends Controller
         $isHeadRequest = ($request && $request->isMethod('HEAD')) || (! empty($_SERVER['REQUEST_METHOD']) && strtoupper($_SERVER['REQUEST_METHOD']) === 'HEAD');
 
         $routeKind = $routeKind ?? ($contextType ?? 'other');
-        $token = bin2hex(random_bytes(12));
         $owner = $this->streamOwnerKey($subscriber);
         $player = $owner.'|'.$this->clientFingerprint($request);
-        $trace = [
-            'token' => substr($token, 0, 12),
+        $requestTrace = [
             'kind' => $routeKind,
             'stream' => $streamId,
             'head' => $isHeadRequest,
             'range' => $rangeHeader ? substr((string) $rangeHeader, 0, 60) : null,
         ];
-        GateTrace::ev('request_accepted', $trace + ['owner' => $owner, 'player' => substr(hash('sha256', $player), 0, 12)]);
 
-        // Trusted metadata (movies/series only) and the resolved single range.
-        $earlyCapable = in_array($routeKind, ['movie', 'series'], true);
+        $candidates = $this->prepareCandidates($target, $defaultContentType);
+        if ($candidates === []) {
+            GateTrace::ev('request_failed', $requestTrace + ['result' => 'no_provider']);
+            $this->sendGateRefusal(404, 'Stream not available from any provider.', $isHeadRequest);
+            exit;
+        }
+
+        // A player stays on the line it started this title on: a seek must read the same file.
+        $bindKey = $this->bindingKey($player, $routeKind, $streamId);
+        $bound = $bindKey ? $this->boundGateKey($bindKey) : null;
+        $candidates = count($candidates) > 1 ? app(ProviderSelector::class)->order($candidates, $bound) : $candidates;
+        if ($bound !== null && $candidates[0]['gateKey'] === $bound && ($isHeadRequest || $this->rangeStart($rangeHeader) > 0)) {
+            $candidates = [$candidates[0]];
+        }
+        $candidates = array_slice($candidates, 0, max(1, (int) config('services.xtream.failover.max_candidates', 3)));
+
+        // Trusted metadata (movies/series only, and only when a single line can serve the request: sizes
+        // differ between providers) and the resolved single range.
+        $earlyCapable = in_array($routeKind, ['movie', 'series'], true) && count($candidates) === 1;
         $metaCache = null;
         $metaKey = null;
         $meta = null;
@@ -1153,7 +1260,7 @@ class XtreamCodeController extends Controller
         if ($earlyCapable) {
             try {
                 $metaCache = StreamMetadataCache::make();
-                $metaKey = $metaCache->key($routeKind, $targetUrl);
+                $metaKey = $metaCache->key($routeKind, $candidates[0]['url']);
                 $meta = $metaCache->get($metaKey);
             } catch (\Throwable $e) {
                 $meta = null;
@@ -1167,54 +1274,119 @@ class XtreamCodeController extends Controller
         // Answerable locally from trusted metadata (HEAD, unsatisfiable range): no gate, no provider connection.
         if ($plan && ($plan['status'] === 416 || $isHeadRequest)) {
             $this->emitPlannedHeaders($plan, $meta['type']);
-            GateTrace::ev('headers_sent', $trace + ['status' => $plan['status'], 'source' => 'local_metadata']);
-            GateTrace::ev('request_completed', $trace + ['result' => 'local_answer', 'status' => $plan['status']]);
+            GateTrace::ev('headers_sent', $requestTrace + ['status' => $plan['status'], 'source' => 'local_metadata']);
+            GateTrace::ev('request_completed', $requestTrace + ['result' => 'local_answer', 'status' => $plan['status']]);
             exit;
         }
-
-        try {
-            $admission = StreamAdmission::make();
-        } catch (\Throwable $e) {
-            // Fail closed: without a working lock no upstream connection may be opened.
-            GateTrace::ev('request_failed', $trace + ['result' => 'gate_unavailable']);
-            $this->sendGateRefusal(503, 'Stream gate unavailable.', $isHeadRequest);
-            exit;
-        }
-
-        $transfer = new StreamTransfer($token);
-        $transfer->registry = $admission->registry();
-        $transfer->metaCache = $metaCache;
-        $transfer->metaKey = $metaKey;
-        $transfer->learnMetadata = $earlyCapable && $metaCache !== null;
-        $transfer->fault = GateTrace::fault($request);
-        $transfer->traceFields = $trace;
-
-        // Fatal errors skip finally: release from a shutdown function too (idempotent, and never while the
-        // cURL handle still exists).
-        register_shutdown_function(function () use ($admission, $transfer, $player) {
-            $this->finishGate($admission, $transfer, $player, 'shutdown');
-        });
 
         $slot = null;
         $outcome = 'unknown';
+        $current = null;
+        $count = count($candidates);
         try {
-            $outcome = $this->runGatedStream($admission, $transfer, [
-                'targetUrl' => $targetUrl,
-                'defaultContentType' => $defaultContentType,
-                'request' => $request,
-                'streamId' => $streamId,
-                'contextType' => $contextType,
-                'subscriber' => $subscriber,
-                'rangeHeader' => $rangeHeader,
-                'isHead' => $isHeadRequest,
-                'owner' => $owner,
-                'player' => $player,
-                'plan' => $plan,
-                'meta' => $meta,
-                'routeKind' => $routeKind,
-            ], $slot);
+            foreach ($candidates as $i => $cand) {
+                $isLast = $i === $count - 1;
+                $token = bin2hex(random_bytes(12));
+                $trace = $requestTrace + ['token' => substr($token, 0, 12), 'gate' => $cand['gateKey'], 'attempt' => $i + 1];
+                GateTrace::ev('request_accepted', $trace + ['owner' => $owner, 'player' => substr(hash('sha256', $player), 0, 12)]);
+
+                try {
+                    $admission = StreamAdmission::make($cand['gateKey'], $cand['slots']);
+                } catch (\Throwable $e) {
+                    // Fail closed: without a working lock no upstream connection may be opened.
+                    GateTrace::ev('request_failed', $trace + ['result' => 'gate_unavailable']);
+                    if ($isLast) {
+                        $this->sendGateRefusal(503, 'Stream gate unavailable.', $isHeadRequest);
+                        $outcome = 'gate_unavailable';
+                    }
+
+                    continue;
+                }
+
+                $transfer = new StreamTransfer($token);
+                $transfer->registry = $admission->registry();
+                $transfer->metaCache = $metaCache;
+                $transfer->metaKey = $metaKey;
+                $transfer->learnMetadata = in_array($routeKind, ['movie', 'series'], true);
+                if ($transfer->learnMetadata && $metaCache === null) {
+                    // Several candidates: still learn this line's metadata for later single-line requests.
+                    try {
+                        $transfer->metaCache = StreamMetadataCache::make();
+                        $transfer->metaKey = $transfer->metaCache->key($routeKind, $cand['url']);
+                    } catch (\Throwable $e) {
+                        $transfer->learnMetadata = false;
+                    }
+                }
+                $transfer->fault = GateTrace::fault($request);
+                $transfer->traceFields = $trace;
+                $current = [$admission, $transfer];
+
+                // Fatal errors skip finally: release from a shutdown function too (idempotent, and never while
+                // the cURL handle still exists).
+                register_shutdown_function(function () use ($admission, $transfer, $player) {
+                    $this->finishGate($admission, $transfer, $player, 'shutdown');
+                });
+
+                $run = $this->runGatedStream($admission, $transfer, [
+                    'targetUrl' => $cand['url'],
+                    'defaultContentType' => $cand['contentType'],
+                    'request' => $request,
+                    'streamId' => $streamId,
+                    'providerStreamId' => $cand['providerStreamId'] ?? $streamId,
+                    'endpoint' => $cand['endpoint'],
+                    'gateKey' => $cand['gateKey'],
+                    'lineId' => $cand['lineId'],
+                    'contextType' => $contextType,
+                    'subscriber' => $subscriber,
+                    'rangeHeader' => $rangeHeader,
+                    'isHead' => $isHeadRequest,
+                    'owner' => $owner,
+                    'player' => $player,
+                    'plan' => $plan,
+                    'meta' => $meta,
+                    'routeKind' => $routeKind,
+                    'allowFailover' => ! $isLast,
+                    'attempt' => $i + 1,
+                ], $slot);
+
+                // The slot first (the handle is already destroyed), then the advisory per-subscriber slot.
+                $this->finishGate($admission, $transfer, $player, 'finally');
+                $this->releaseStreamSlot($slot);
+                $slot = null;
+                $this->sessions()->finish($transfer->sessionId, $run['outcome'], $run['result'], $transfer->firstByteAfter(), $run['reason']);
+                $current = null;
+
+                if ($run['failover']) {
+                    if ($run['reason'] !== 'line_full') {
+                        ProviderSelector::startCooldown($cand['gateKey']);
+                    }
+                    GateTrace::ev('failover', $trace + ['reason' => $run['reason']]);
+                    $outcome = 'failover_exhausted';
+
+                    continue;
+                }
+
+                $outcome = $run['outcome'];
+                if (($run['result']['headers_sent'] ?? false) && ! ($run['result']['error_sent'] ?? false)) {
+                    if ($bindKey && $bound !== $cand['gateKey']) {
+                        $this->bindLine($bindKey, $cand['gateKey']);
+                    }
+                    if ($routeKind === 'live' && $request && ! empty($run['result']['effective_origin'])) {
+                        // HLS segments of this playlist come from where the playlist really came from.
+                        $this->grantHls($request, $subscriber, $run['result']['effective_origin'], $cand['lineId'], $cand['gateKey']);
+                    }
+                }
+                break;
+            }
         } catch (\Throwable $e) {
             $outcome = 'exception:'.class_basename($e);
+            if ($current) {
+                [$a, $t] = $current;
+                $this->finishGate($a, $t, $player, 'finally');
+                $this->sessions()->finish($t->sessionId, 'exception', null, $t->firstByteAfter(), class_basename($e));
+            }
+            $this->releaseStreamSlot($slot);
+            GateTrace::ev('request_completed', $requestTrace + ['result' => $outcome]);
             if (! headers_sent()) {
                 throw $e; // normal Laravel error response
             }
@@ -1224,20 +1396,95 @@ class XtreamCodeController extends Controller
                 report($e);
             } catch (\Throwable $ignored) {
             }
-        } finally {
-            // The account slot first (the handle is already destroyed), then the advisory per-subscriber slot.
-            $this->finishGate($admission, $transfer, $player, 'finally');
-            $this->releaseStreamSlot($slot);
-            GateTrace::ev('request_completed', $trace + ['result' => $outcome]);
+            exit;
         }
 
+        GateTrace::ev('request_completed', $requestTrace + ['result' => $outcome]);
         exit;
     }
 
     /**
-     * Admission, optional early headers, waiting for the slot, then the relay. Returns a short outcome label.
+     * Normalise $target into candidates with their gate (provider account) and connection limit.
      */
-    private function runGatedStream(StreamAdmission $admission, StreamTransfer $transfer, array $c, ?array &$slot): string
+    private function prepareCandidates($target, string $defaultContentType): array
+    {
+        $list = is_string($target) ? [['url' => $target, 'endpoint' => $this->providers()->endpointForUrl($target)]] : (array) $target;
+        $out = [];
+        foreach ($list as $t) {
+            if (empty($t['url'])) {
+                continue;
+            }
+            /** @var ProviderEndpoint|null $endpoint */
+            $endpoint = $t['endpoint'] ?? null;
+            $out[] = [
+                'url' => (string) $t['url'],
+                'endpoint' => $endpoint,
+                'providerStreamId' => isset($t['providerStreamId']) ? (string) $t['providerStreamId'] : null,
+                'contentType' => $t['contentType'] ?? $defaultContentType,
+                // A URL of no known provider account (e.g. a local item elsewhere) has its own "direct" gate.
+                'gateKey' => $endpoint ? $endpoint->gateKey : 'direct',
+                'slots' => $endpoint ? $endpoint->maxConnections : max(1, (int) config('services.xtream.direct_max_connections', 1)),
+                'lineId' => $endpoint?->lineId,
+            ];
+        }
+
+        return $out;
+    }
+
+    private function bindingKey(string $player, string $routeKind, ?string $streamId): ?string
+    {
+        if ($streamId === null || $streamId === '' || ! $this->providers()->usingLines()) {
+            return null;
+        }
+
+        return 'stream_bind_'.substr(hash('sha256', $player."\n".$routeKind."\n".$streamId), 0, 40);
+    }
+
+    private function boundGateKey(string $bindKey): ?string
+    {
+        try {
+            $v = Cache::get($bindKey);
+        } catch (\Throwable $e) {
+            return null;
+        }
+
+        return is_string($v) && $v !== '' ? $v : null;
+    }
+
+    private function bindLine(string $bindKey, string $gateKey): void
+    {
+        try {
+            Cache::put($bindKey, $gateKey, max(60, (int) config('services.xtream.failover.sticky_seconds', 21600)));
+        } catch (\Throwable $e) {
+        }
+    }
+
+    private function rangeStart(?string $rangeHeader): int
+    {
+        return ($rangeHeader && preg_match('/bytes\s*=\s*(\d+)\s*-/i', $rangeHeader, $m)) ? (int) $m[1] : 0;
+    }
+
+    protected function providers(): ProviderRegistry
+    {
+        return app(ProviderRegistry::class);
+    }
+
+    protected function catalogue(): CatalogueService
+    {
+        return app(CatalogueService::class);
+    }
+
+    private function sessions(): StreamSessionRecorder
+    {
+        return app(StreamSessionRecorder::class);
+    }
+
+    /**
+     * Admission, optional early headers, waiting for the slot, then the relay.
+     *
+     * @return array{outcome: string, failover: bool, reason: ?string, result: ?array}
+     */
+    private function runGatedStream(StreamAdmission $admission, StreamTransfer $transfer, array $c, ?array &$slot): array
     {
         $trace = $transfer->traceFields;
         $isHead = $c['isHead'];
@@ -1250,9 +1497,12 @@ class XtreamCodeController extends Controller
 
         if ($state === StreamAdmission::REFUSED) {
             GateTrace::ev('admission_refused', $trace);
+            if ($c['allowFailover']) {
+                return ['outcome' => 'line_full', 'failover' => true, 'reason' => 'line_full', 'result' => null];
+            }
             $this->sendGateRefusal(503, 'Stream provider connection is in use (connection limit reached).', $isHead);
 
-            return 'refused_503';
+            return ['outcome' => 'refused_503', 'failover' => false, 'reason' => 'line_full', 'result' => null];
         }
 
         $earlySent = false;
@@ -1285,8 +1535,9 @@ class XtreamCodeController extends Controller
                             ? $this->sendGateRefusal(409, 'Stream replaced by a newer request from this player.', $isHead)
                             : $this->sendGateRefusal(503, 'Stream provider connection is in use (connection limit reached).', $isHead);
                     }
+
                     // With early headers sent no status can follow: ending the response closes the connection.
-                    return 'handover_'.$why;
+                    return ['outcome' => 'handover_'.$why, 'failover' => false, 'reason' => $why, 'result' => null];
                 }
             }
         }
@@ -1295,14 +1546,19 @@ class XtreamCodeController extends Controller
 
         // A HEAD probe is not a playback connection: it must not count against (or cut) running streams.
         $slot = $isHead ? null : $this->registerStreamSlot($c['subscriber'], $c['contextType']);
+        $transfer->startedAt = microtime(true);
+        if (! $isHead) {
+            $transfer->sessionId = $this->sessions()->start($c['lineId'], $c['gateKey'], $c['subscriber'], $c['routeKind'],
+                $c['streamId'], $c['providerStreamId'], $c['attempt']);
+        }
 
         return $earlySent ? $this->relayAfterEarlyHeaders($transfer, $c) : $this->relayNormal($transfer, $c, $slot);
     }
 
     /**
-     * Relay for a request whose headers were already sent from trusted metadata.
+     * Relay for a request whose headers were already sent from trusted metadata (never fails over).
      */
-    private function relayAfterEarlyHeaders(StreamTransfer $transfer, array $c): string
+    private function relayAfterEarlyHeaders(StreamTransfer $transfer, array $c): array
     {
         $attempts = 0;
         do {
@@ -1323,6 +1579,7 @@ class XtreamCodeController extends Controller
         $this->logStreamOutcome($result, [
             'context' => $c['contextType'],
             'stream_id' => $c['streamId'],
+            'line' => $c['lineId'],
             'ext' => $this->normalizeExtension(pathinfo(parse_url($c['targetUrl'], PHP_URL_PATH) ?? '', PATHINFO_EXTENSION)),
             'fallback_ext' => null,
             'attempts' => $attempts,
@@ -1333,19 +1590,25 @@ class XtreamCodeController extends Controller
             'subscriber_id' => $c['subscriber']->id ?? null,
         ]);
 
-        return 'early_'.($result['stopped'] ?? ($result['curl_errno'] ? 'curl_error' : 'complete'));
+        $outcome = 'early_'.($result['stopped'] ?? ($result['curl_errno'] ? 'curl_error' : 'complete'));
+
+        return ['outcome' => $outcome, 'failover' => false, 'reason' => $this->failureReason($result), 'result' => $result];
     }
 
     /**
-     * Unchanged pre-gate flow (retries and extension fallback), now strictly sequential inside one gate hold.
+     * Pre-gate relay flow (retries and extension fallback), strictly sequential inside one slot hold.
+     * With another line still available, a provider failure before the first byte returns failover
+     * instead of an error (same-URL retries are skipped then: the next line is the better retry).
      */
-    private function relayNormal(StreamTransfer $transfer, array $c, ?array $slot): string
+    private function relayNormal(StreamTransfer $transfer, array $c, ?array $slot): array
     {
         $targetUrl = $c['targetUrl'];
         $request = $c['request'];
         $isHeadRequest = $c['isHead'];
         $contextType = $c['contextType'];
         $rangeHeader = $c['rangeHeader'];
+        $providerConfig = $c['endpoint'] ? $c['endpoint']->config() : null;
+        $providerStreamId = (string) ($c['providerStreamId'] ?? '');
         $started = microtime(true);
         $fallbackUsed = null;
 
@@ -1353,7 +1616,7 @@ class XtreamCodeController extends Controller
         $attempts = 1;
 
         // Connection-limit style refusals can clear once a previous stream on the line has closed.
-        while (! $result['headers_sent'] && $result['stopped'] === null && ! $isHeadRequest
+        while (! $c['allowFailover'] && ! $result['headers_sent'] && $result['stopped'] === null && ! $isHeadRequest
             && in_array($result['http_code'], self::STREAM_RETRYABLE_STATUSES, true)
             && $attempts < self::STREAM_MAX_ATTEMPTS && ! connection_aborted()) {
             usleep(500000 * $attempts);
@@ -1363,10 +1626,10 @@ class XtreamCodeController extends Controller
 
         // Movies: the provider may store this title under a different container. Try the extension
         // the player asked for and the mp4<->mkv twin, once each, and remember what actually works.
-        if (! $result['headers_sent'] && $result['stopped'] === null && $contextType === 'movie' && $c['streamId']
+        if (! $result['headers_sent'] && $result['stopped'] === null && $contextType === 'movie' && $providerStreamId !== '' && $providerConfig
             && in_array($result['http_code'], [404, 410], true)
-            && ($base = $this->providerMovieUrlBase($targetUrl, $c['streamId'])) !== null) {
-            $this->forgetVodExtension($c['streamId']);
+            && ($base = $this->providerMovieUrlBase($targetUrl, $providerStreamId, $providerConfig)) !== null) {
+            $this->forgetVodExtension($providerStreamId, $providerConfig);
             $currentExt = $this->normalizeExtension(pathinfo(parse_url($targetUrl, PHP_URL_PATH) ?? '', PATHINFO_EXTENSION));
 
             foreach ($this->vodFallbackExtensions($currentExt, $request) as $altExt) {
@@ -1380,7 +1643,7 @@ class XtreamCodeController extends Controller
                 $altResult = $this->relayUpstream($base.'.'.$altExt, $altType, $rangeHeader, $isHeadRequest, $contextType, $slot, $transfer);
                 $attempts++;
                 if ($altResult['headers_sent']) {
-                    $this->rememberVodExtension($c['streamId'], $altExt);
+                    $this->rememberVodExtension($providerStreamId, $altExt, $providerConfig);
                     $fallbackUsed = $altExt;
                 }
                 if ($altResult['headers_sent'] || $altResult['stopped'] !== null) {
@@ -1390,26 +1653,64 @@ class XtreamCodeController extends Controller
             }
         }
 
+        $failover = ! $result['headers_sent'] && $c['allowFailover'] && $this->failoverEligible($result);
+
         $clientStatus = null;
-        if (! $result['headers_sent'] && $result['stopped'] !== 'client_aborted') {
+        if (! $failover && ! $result['headers_sent'] && $result['stopped'] !== 'client_aborted') {
             $clientStatus = $this->sendStreamError($result, $isHeadRequest);
+            $result['error_sent'] = true;
             GateTrace::ev('headers_sent', $transfer->traceFields + ['status' => $clientStatus, 'source' => 'error']);
         }
 
         $this->logStreamOutcome($result, [
             'context' => $contextType,
             'stream_id' => $c['streamId'],
+            'line' => $c['lineId'],
             'ext' => $this->normalizeExtension(pathinfo(parse_url($targetUrl, PHP_URL_PATH) ?? '', PATHINFO_EXTENSION)),
             'fallback_ext' => $fallbackUsed,
             'attempts' => $attempts,
-            'client_status' => $clientStatus,
+            'client_status' => $failover ? 'failover' : $clientStatus,
             'head' => $isHeadRequest,
             'range' => $rangeHeader ? true : false,
             'subscriber_id' => $c['subscriber']->id ?? null,
             'seconds' => round(microtime(true) - $started, 2),
         ]);
 
-        return $clientStatus !== null ? 'error_'.$clientStatus : ($result['stopped'] ?? ($result['curl_errno'] ? 'curl_error' : 'complete'));
+        if ($failover) {
+            return ['outcome' => 'failover', 'failover' => true, 'reason' => $this->failureReason($result), 'result' => $result];
+        }
+        $outcome = $clientStatus !== null ? 'error_'.$clientStatus : ($result['stopped'] ?? ($result['curl_errno'] ? 'curl_error' : 'complete'));
+
+        return ['outcome' => $outcome, 'failover' => false, 'reason' => $clientStatus !== null ? $this->failureReason($result) : null, 'result' => $result];
+    }
+
+    /** A provider-side failure with nothing sent to the player yet: another line may serve the request. */
+    private function failoverEligible(array $result): bool
+    {
+        if (! in_array($result['stopped'], [null, 'stalled'], true) || connection_aborted()) {
+            return false;
+        }
+
+        return $result['curl_errno'] !== 0 || $result['http_code'] === 0
+            || ($result['http_code'] >= 400 && $result['http_code'] !== 416);
+    }
+
+    /** Normal ends of a transfer (viewer left, newer request, promised length done): not failures. */
+    private const NORMAL_STOPS = ['complete', 'client_aborted', 'superseded', 'yielded', 'budget_complete', 'head_done'];
+
+    private function failureReason(array $result): ?string
+    {
+        if (in_array($result['stopped'], self::NORMAL_STOPS, true)) {
+            return null;
+        }
+        if ($result['stopped'] !== null) {
+            return (string) $result['stopped'];
+        }
+        if ($result['curl_errno'] !== 0) {
+            return 'curl_'.$result['curl_errno'];
+        }
+
+        return $result['http_code'] >= 400 || $result['http_code'] === 0 ? 'http_'.$result['http_code'] : null;
     }
 
     /**
@@ -1680,6 +1981,9 @@ class XtreamCodeController extends Controller
                     if ($out !== '') {
                         if ($bytes === 0) {
                             GateTrace::ev('first_body_byte', $trace);
+                            if ($transfer) {
+                                $transfer->firstByteAt ??= microtime(true);
+                            }
                         }
                         echo $out;
                         flush();
@@ -1725,6 +2029,9 @@ class XtreamCodeController extends Controller
 
                 if ($bytes === 0) {
                     GateTrace::ev('first_body_byte', $trace);
+                    if ($transfer) {
+                        $transfer->firstByteAt ??= microtime(true);
+                    }
                 }
                 echo $chunk;
                 flush();
@@ -1778,9 +2085,11 @@ class XtreamCodeController extends Controller
         });
 
         GateTrace::ev('upstream_connect_start', $trace);
+        $effectiveUrl = '';
         try {
             curl_exec($ch);
             $curlErrno = curl_errno($ch);
+            $effectiveUrl = (string) curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
         } finally {
             curl_close($ch);
             unset($ch);
@@ -1817,7 +2126,20 @@ class XtreamCodeController extends Controller
             'curl_errno' => $curlErrno,
             'stopped' => $stopped,
             'bytes' => $bytes,
+            // scheme://host[:port] the provider finally answered from (after redirects); never the path,
+            // which carries credentials. Used as the HLS segment origin of live playlists.
+            'effective_origin' => $this->urlOrigin($effectiveUrl),
         ];
+    }
+
+    private function urlOrigin(string $url): ?string
+    {
+        $p = parse_url($url);
+        if (empty($p['scheme']) || empty($p['host']) || ! in_array(strtolower($p['scheme']), ['http', 'https'], true)) {
+            return null;
+        }
+
+        return strtolower($p['scheme']).'://'.$p['host'].(isset($p['port']) ? ':'.$p['port'] : '');
     }
 
     /**
@@ -1974,9 +2296,8 @@ class XtreamCodeController extends Controller
     /**
      * "{host}/movie/{user}/{pass}/{streamId}" when $targetUrl is a provider movie URL, else null.
      */
-    private function providerMovieUrlBase(string $targetUrl, string $streamId): ?string
+    private function providerMovieUrlBase(string $targetUrl, string $streamId, array $config): ?string
     {
-        $config = $this->getUpstreamConfig();
         $base = "{$config['host']}/movie/{$config['username']}/{$config['password']}/{$streamId}";
 
         return str_starts_with($targetUrl, $base.'.') ? $base : null;
@@ -2117,16 +2438,119 @@ class XtreamCodeController extends Controller
     {
         $path = $request->path();
         $path = preg_replace('#^public/#', '', $path);
-        $hlsHost = rtrim((string) config('services.xtream.hls_host', ''), '/');
-        if ($hlsHost === '') {
+
+        // Only a plain relative segment path: no traversal, no scheme, no host switching (never an open proxy).
+        if (! preg_match('#^hls/[A-Za-z0-9._~\-/=%+]+$#', $path) || str_contains($path, '..') || str_contains($path, '//')) {
+            return response("Invalid HLS path\n", 400);
+        }
+
+        // Segments carry no credentials, so they are served only to a client that opened an authenticated
+        // live stream recently (grant keyed by IP + User-Agent), and the account is re-checked every time.
+        $grant = $this->hlsGrant($request);
+        $subscriber = $grant ? $this->subscriberFromHlsGrant($grant) : null;
+        if (! $subscriber) {
+            return response("HLS access requires an authenticated live stream.\n", 403);
+        }
+
+        $origin = (string) ($grant['origin'] ?? '');
+        if ($origin === '') {
+            $origin = rtrim((string) config('services.xtream.hls_host', ''), '/');
+            if ($origin !== '' && ! preg_match('#^https?://#i', $origin)) {
+                $origin = 'http://'.$origin;
+            }
+        }
+        if ($origin === '') {
             return response('HLS source is not configured.', 503);
         }
-        if (! preg_match('#^https?://#i', $hlsHost)) {
-            $hlsHost = 'http://'.$hlsHost;
-        }
-        $targetUrl = "{$hlsHost}/{$path}";
+        $this->putHlsGrant($request, $grant); // sliding window while the segments keep coming
 
-        return $this->proxyStream($targetUrl, 'video/mp2t', $request, null, 'live');
+        // Segments count against the connection limit of the account that served the playlist.
+        $endpoint = $this->hlsEndpoint($grant);
+        if (! $endpoint && ! empty($grant['line'])) {
+            return response('HLS source is no longer available.', 503); // the playlist's line was disabled
+        }
+        $target = $endpoint ? [['url' => "{$origin}/{$path}", 'endpoint' => $endpoint]] : "{$origin}/{$path}";
+
+        return $this->proxyStream($target, 'video/mp2t', $request, null, 'live', $subscriber, 1, 'hls');
+    }
+
+    private function hlsEndpoint(array $grant): ?ProviderEndpoint
+    {
+        $gate = (string) ($grant['gate'] ?? '');
+        if ($gate === 'account') {
+            return $this->providers()->usingLines() ? null : $this->providers()->legacy();
+        }
+        if (! empty($grant['line'])) {
+            $endpoint = $this->providers()->line((int) $grant['line']);
+
+            return ($endpoint && $endpoint->enabled) ? $endpoint : null;
+        }
+
+        return null;
+    }
+
+    private const HLS_GRANT_SECONDS = 900;
+
+    private function hlsGrantKey(Request $request): string
+    {
+        return 'hls_grant_'.$this->clientFingerprint($request);
+    }
+
+    private function hlsGrant(Request $request): ?array
+    {
+        try {
+            $grant = Cache::get($this->hlsGrantKey($request));
+        } catch (\Throwable $e) {
+            return null;
+        }
+
+        return is_array($grant) && isset($grant['owner']) ? $grant : null;
+    }
+
+    private function putHlsGrant(Request $request, array $grant): void
+    {
+        try {
+            Cache::put($this->hlsGrantKey($request), $grant, self::HLS_GRANT_SECONDS);
+        } catch (\Throwable $e) {
+        }
+    }
+
+    /** Record that this client opened an authenticated live stream (origin: provider base, server-side only). */
+    private function grantHls(Request $request, $subscriber, ?string $origin = null, ?int $lineId = null, ?string $gateKey = null): void
+    {
+        $owner = $this->streamOwnerKey($subscriber);
+        if ($owner === 'anon') {
+            return;
+        }
+        $this->putHlsGrant($request, ['owner' => $owner, 'id' => (int) $subscriber->id, 'origin' => $origin, 'line' => $lineId, 'gate' => $gateKey]);
+    }
+
+    /** The grant's account, still active and not expired, or null. */
+    private function subscriberFromHlsGrant(array $grant)
+    {
+        $id = (int) ($grant['id'] ?? 0);
+        if ($id <= 0) {
+            return null;
+        }
+        if (str_starts_with((string) $grant['owner'], 's_')) {
+            $sub = Subscriber::find($id);
+            if (! $sub || ($sub->status && in_array(strtolower($sub->status), ['paused', 'disabled', 'suspended', 'expired'], true))
+                || ($sub->expires_at && strtotime($sub->expires_at) < time())) {
+                return null;
+            }
+
+            return $sub;
+        }
+        $reseller = Reseller::find($id);
+        if (! $reseller || in_array(strtolower((string) $reseller->status), ['suspended', 'disabled', 'inactive'], true)) {
+            return null;
+        }
+        $dummy = new Subscriber;
+        $dummy->id = $reseller->id;
+        $dummy->name = $reseller->name;
+        $dummy->status = 'active';
+
+        return $dummy;
     }
 
     /**
@@ -2140,24 +2564,33 @@ class XtreamCodeController extends Controller
             return response("Unauthorized stream access\n", 403);
         }
 
-        $item = ContentItem::find($stream_id);
+        $item = $this->localItemForPublicId($stream_id); // provider IDs never resolve to local items
         $itemUrl = $item ? (! empty($item->stream_url) ? $item->stream_url : $item->source) : null;
         if ($itemUrl && (str_starts_with($itemUrl, 'http://') || str_starts_with($itemUrl, 'https://'))) {
             $targetUrl = $itemUrl;
         } else {
-            $config = $this->getUpstreamConfig();
             $cleanExt = ltrim($ext ?: 'ts', '.');
-            $targetUrl = "{$config['host']}/live/{$config['username']}/{$config['password']}/{$stream_id}.{$cleanExt}";
+            $targetUrl = $this->providerCandidates('live', (string) $stream_id,
+                fn (ProviderEndpoint $e, string $pid) => ['url' => $e->streamUrl('live', $pid, $cleanExt)]);
         }
 
         if ($request->query('redirect') === '1') {
             if (! config('services.xtream.allow_redirect')) {
                 return $this->providerRedirectDisabled();
             }
-            return redirect()->away($targetUrl, 302, ['Access-Control-Allow-Origin' => '*']);
+            $redirectUrl = $this->firstTargetUrl($targetUrl);
+            if ($redirectUrl === null) {
+                return response("Stream not available from any provider.\n", 404);
+            }
+
+            return redirect()->away($redirectUrl, 302, ['Access-Control-Allow-Origin' => '*']);
         }
 
         $contentType = (strtolower($ext) === 'm3u8') ? 'application/x-mpegURL' : 'video/mp2t';
+        $first = is_array($targetUrl) ? ($targetUrl[0]['endpoint'] ?? null) : null;
+        // Until the playlist's real origin is known (learnt from the provider's final URL), segments go to the
+        // serving account's own host.
+        $this->grantHls($request, $subscriber, $first?->lineId !== null ? $first->host : null, $first?->lineId, $first?->gateKey);
 
         return $this->proxyStream($targetUrl, $contentType, $request, (string) $stream_id, 'live', $subscriber, 1, 'live');
     }
@@ -2173,22 +2606,31 @@ class XtreamCodeController extends Controller
             return response("Unauthorized stream access\n", 403);
         }
 
-        $item = ContentItem::find($stream_id);
+        $item = $this->localItemForPublicId($stream_id); // provider IDs never resolve to local items
         $itemUrl = $item ? (! empty($item->stream_url) ? $item->stream_url : $item->source) : null;
         if ($itemUrl && (str_starts_with($itemUrl, 'http://') || str_starts_with($itemUrl, 'https://'))) {
             $targetUrl = $itemUrl;
             $cleanExt = pathinfo(parse_url($itemUrl, PHP_URL_PATH) ?? '', PATHINFO_EXTENSION) ?: $ext;
         } else {
-            $config = $this->getUpstreamConfig();
-            $cleanExt = $this->getVodExtension($stream_id, $ext);
-            $targetUrl = "{$config['host']}/movie/{$config['username']}/{$config['password']}/{$stream_id}.{$cleanExt}";
+            $targetUrl = $this->providerCandidates('movie', (string) $stream_id, function (ProviderEndpoint $e, string $pid, ?string $known) use ($ext) {
+                $candExt = $this->movieExtFor($pid, (string) $ext, $e->config(), $known);
+
+                return ['url' => $e->streamUrl('movie', $pid, $candExt), 'contentType' => $candExt === 'mkv' ? 'video/x-matroska' : 'video/mp4'];
+            });
+            $firstUrl = $this->firstTargetUrl($targetUrl);
+            $cleanExt = $firstUrl !== null ? (pathinfo(parse_url($firstUrl, PHP_URL_PATH) ?? '', PATHINFO_EXTENSION) ?: $ext) : $ext;
         }
 
         if ($request->query('redirect') === '1') {
             if (! config('services.xtream.allow_redirect')) {
                 return $this->providerRedirectDisabled();
             }
-            return redirect()->away($targetUrl, 302, [
+            $redirectUrl = $this->firstTargetUrl($targetUrl);
+            if ($redirectUrl === null) {
+                return response("Stream not available from any provider.\n", 404);
+            }
+
+            return redirect()->away($redirectUrl, 302, [
                 'Access-Control-Allow-Origin' => '*',
                 'Access-Control-Allow-Headers' => 'Range, Origin, Content-Type, Accept',
             ]);
@@ -2210,21 +2652,27 @@ class XtreamCodeController extends Controller
             return response("Unauthorized stream access\n", 403);
         }
 
-        $item = ContentItem::find($stream_id);
+        $item = $this->localItemForPublicId($stream_id); // provider IDs never resolve to local items
         $itemUrl = $item ? (! empty($item->stream_url) ? $item->stream_url : $item->source) : null;
         if ($itemUrl && (str_starts_with($itemUrl, 'http://') || str_starts_with($itemUrl, 'https://'))) {
             $targetUrl = $itemUrl;
         } else {
-            $config = $this->getUpstreamConfig();
+            // Episode IDs belong to the primary line's catalogue: never sent to another line.
             $cleanExt = ltrim($ext ?: 'mp4', '.');
-            $targetUrl = "{$config['host']}/series/{$config['username']}/{$config['password']}/{$stream_id}.{$cleanExt}";
+            $targetUrl = $this->providerCandidates('series', (string) $stream_id,
+                fn (ProviderEndpoint $e, string $pid) => ['url' => $e->streamUrl('series', $pid, $cleanExt)]);
         }
 
         if ($request->query('redirect') === '1') {
             if (! config('services.xtream.allow_redirect')) {
                 return $this->providerRedirectDisabled();
             }
-            return redirect()->away($targetUrl, 302, [
+            $redirectUrl = $this->firstTargetUrl($targetUrl);
+            if ($redirectUrl === null) {
+                return response("Stream not available from any provider.\n", 404);
+            }
+
+            return redirect()->away($redirectUrl, 302, [
                 'Access-Control-Allow-Origin' => '*',
                 'Access-Control-Allow-Headers' => 'Range, Origin, Content-Type, Accept',
             ]);
@@ -2246,15 +2694,23 @@ class XtreamCodeController extends Controller
             return response("Unauthorized stream access\n", 403);
         }
 
-        $config = $this->getUpstreamConfig();
         $cleanExt = ltrim($ext ?: 'ts', '.');
-        $targetUrl = "{$config['host']}/timeshift/{$config['username']}/{$config['password']}/{$duration}/{$start}/{$stream_id}.{$cleanExt}";
+        $targetUrl = $this->providerCandidates('live', (string) $stream_id, function (ProviderEndpoint $e, string $pid) use ($duration, $start, $cleanExt) {
+            $c = $e->config();
+
+            return ['url' => "{$c['host']}/timeshift/{$c['username']}/{$c['password']}/{$duration}/{$start}/{$pid}.{$cleanExt}"];
+        });
 
         if ($request->query('redirect') === '1') {
             if (! config('services.xtream.allow_redirect')) {
                 return $this->providerRedirectDisabled();
             }
-            return redirect()->away($targetUrl, 302, [
+            $redirectUrl = $this->firstTargetUrl($targetUrl);
+            if ($redirectUrl === null) {
+                return response("Stream not available from any provider.\n", 404);
+            }
+
+            return redirect()->away($redirectUrl, 302, [
                 'Access-Control-Allow-Origin' => '*',
                 'Access-Control-Allow-Headers' => 'Range, Origin, Content-Type, Accept',
             ]);
@@ -2282,20 +2738,28 @@ class XtreamCodeController extends Controller
             return response("Unauthorized stream access\n", 403);
         }
 
-        $config = $this->getUpstreamConfig();
-        $targetUrl = "{$config['host']}/streaming/timeshift.php?".http_build_query([
-            'username' => $config['username'],
-            'password' => $config['password'],
-            'stream' => $stream_id,
-            'duration' => $duration,
-            'start' => $start,
-        ]);
+        $targetUrl = $this->providerCandidates('live', (string) $stream_id, function (ProviderEndpoint $e, string $pid) use ($duration, $start) {
+            $c = $e->config();
+
+            return ['url' => "{$c['host']}/streaming/timeshift.php?".http_build_query([
+                'username' => $c['username'],
+                'password' => $c['password'],
+                'stream' => $pid,
+                'duration' => $duration,
+                'start' => $start,
+            ])];
+        });
 
         if ($request->query('redirect') === '1') {
             if (! config('services.xtream.allow_redirect')) {
                 return $this->providerRedirectDisabled();
             }
-            return redirect()->away($targetUrl, 302, [
+            $redirectUrl = $this->firstTargetUrl($targetUrl);
+            if ($redirectUrl === null) {
+                return response("Stream not available from any provider.\n", 404);
+            }
+
+            return redirect()->away($redirectUrl, 302, [
                 'Access-Control-Allow-Origin' => '*',
                 'Access-Control-Allow-Headers' => 'Range, Origin, Content-Type, Accept',
             ]);

@@ -3,11 +3,16 @@
 namespace App\Services\Streaming;
 
 /**
- * Admission protocol (Phase 2C design review §2.2), combining the OS lock (exclusivity) and the intent
- * registry (who may wait for it). Every decision is made while holding the gate's meta lock.
+ * Admission protocol (Phase 2C design review §2.2), per provider account: the OS locks (exclusivity and
+ * the account's connection limit) plus the intent registry (who may wait for a slot). Every decision is
+ * made while holding the global meta lock.
  *
  * Player identity = owner (authenticated subscriber key) + client fingerprint (hash of IP + User-Agent).
- * A request may only wait for, and supersede, a holder of the SAME player. Any other holder -> refused.
+ *
+ * - A free slot (fewer locked slots than the account's limit) is taken at once. Any other stream of the
+ *   same player, on any account, is told to stop (newest request wins; provider switching included).
+ * - No free slot and a holder on this account is the SAME player: supersede it and wait for its slot.
+ * - No free slot otherwise: refused (the caller may try another provider line).
  */
 final class StreamAdmission
 {
@@ -26,9 +31,9 @@ final class StreamAdmission
         private StreamIntentRegistry $registry,
     ) {}
 
-    public static function make(): self
+    public static function make(string $key = UpstreamConnectionGate::KEY, int $slots = 1): self
     {
-        $gate = UpstreamConnectionGate::make();
+        $gate = UpstreamConnectionGate::make($key, $slots);
 
         return new self($gate, StreamIntentRegistry::forGate($gate));
     }
@@ -38,14 +43,25 @@ final class StreamAdmission
         return $this->registry;
     }
 
+    public function gate(): UpstreamConnectionGate
+    {
+        return $this->gate;
+    }
+
     public function holdsGate(): bool
     {
         return $this->gate->isHeld();
     }
 
+    /** Locked slots of this account right now. */
+    public function activeConnections(): int
+    {
+        return (int) $this->gate->withMeta(fn () => $this->gate->activeCount());
+    }
+
     /**
-     * First admission attempt: acquired (gate was free), wait (same player holds it: newest intent set,
-     * holder told to stop) or refused (anyone else holds it, or the holder is unknown).
+     * First admission attempt: acquired (a slot was free), wait (no free slot, but this player holds one of
+     * this account's slots: newest intent set, holder told to stop) or refused.
      */
     public function enter(string $token, string $owner, string $player, array $info = [], bool $mayWait = true): string
     {
@@ -57,14 +73,20 @@ final class StreamAdmission
                 return self::ACQUIRED;
             }
 
-            $holder = $this->registry->holder();
-            if (! $holder || $holder['owner'] !== $owner || $holder['player'] !== $player || ! $mayWait) {
+            $own = null;
+            foreach ($this->registry->holders() as $holder) {
+                if ($holder['owner'] === $owner && $holder['player'] === $player) {
+                    $own = $holder;
+                    break;
+                }
+            }
+            if (! $own || ! $mayWait) {
                 return self::REFUSED;
             }
 
             // Same player (a seek, probe or item change): newest intent wins.
             $this->registry->setLatestIntent($player, $token);
-            $this->registry->markSuperseded($holder['token']);
+            $this->registry->markSuperseded($own['token']);
 
             return self::WAIT;
         });
@@ -82,21 +104,22 @@ final class StreamAdmission
 
                 return self::ACQUIRED;
             }
-            $holder = $this->registry->holder();
-            if (! $holder || $holder['player'] !== $player) {
-                // The slot was taken by someone else in between: never bypass it.
-                return self::REFUSED;
+            foreach ($this->registry->holders() as $holder) {
+                if ($holder['player'] === $player) {
+                    return self::WAITING; // our previous stream is still closing
+                }
             }
 
-            return self::WAITING;
+            // The slot was taken by someone else in between: never bypass it.
+            return self::REFUSED;
         });
     }
 
     /**
-     * Release, in this order, under the meta lock: clear this request's records, then unlock the gate.
+     * Release, in this order, under the meta lock: clear this request's records, then unlock the slot.
      * Idempotent. The caller guarantees the upstream cURL handle no longer exists.
      *
-     * @return bool true if the gate was held and has now been released
+     * @return bool true if a slot was held and has now been released
      */
     public function leave(string $token, string $player): bool
     {
@@ -128,7 +151,14 @@ final class StreamAdmission
             'pid' => getmypid(),
             'kind' => $info['kind'] ?? null,
             'started' => microtime(true),
-        ]);
+        ], (int) $this->gate->heldSlot());
         $this->registry->setLatestIntent($player, $token);
+
+        // Newest request wins: any other stream of this player (other slot or other account) stops.
+        foreach ($this->registry->allHolders() as $other) {
+            if ($other['player'] === $player && $other['token'] !== $token) {
+                $this->registry->markSuperseded($other['token']);
+            }
+        }
     }
 }

@@ -8,6 +8,7 @@ use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\EpgScheduleController;
 use App\Http\Controllers\IntegrationController;
 use App\Http\Controllers\PackageController;
+use App\Http\Controllers\ProviderLineController;
 use App\Http\Controllers\ResellerController;
 use App\Http\Controllers\ServerController;
 use App\Http\Controllers\StreamSourceController;
@@ -90,6 +91,8 @@ Route::prefix('api')->middleware('web')->group(function () {
             Route::apiResource('packages', PackageController::class);
             Route::apiResource('servers', ServerController::class);
             Route::apiResource('sources', StreamSourceController::class);
+            Route::apiResource('provider-lines', ProviderLineController::class);
+            Route::post('provider-lines/{provider_line}/check', [ProviderLineController::class, 'check']);
             Route::apiResource('categories', ContentCategoryController::class);
             Route::apiResource('epg', EpgScheduleController::class);
             Route::apiResource('resellers', ResellerController::class);

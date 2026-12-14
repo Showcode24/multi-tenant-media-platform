@@ -149,9 +149,8 @@ const ALL_NAV_GROUPS = [
   {
     label: 'Infrastructure',
     items: [
-      { id: 'servers', label: 'Servers', icon: Server },
+      { id: 'servers', label: 'Provider Lines', icon: Server },
       { id: 'streams', label: 'Streams', icon: Radio },
-      { id: 'stream-sources', label: 'Stream Sources', icon: Signal },
       { id: 'monitoring', label: 'Stream Monitoring', icon: Activity },
       { id: 'stream-logs', label: 'Stream Logs', icon: FileCode2 },
     ],
@@ -189,7 +188,7 @@ const pageMeta = {
   series: { eyebrow: 'Content library', title: 'TV Series', description: 'Manage series, seasons, episodes, and artwork.' },
   categories: { eyebrow: 'Content library', title: 'Categories', description: 'Keep your content catalog organized for fast discovery.' },
   epg: { eyebrow: 'Content library', title: 'EPG', description: 'Connect program guides to channels and keep schedules current.' },
-  servers: { eyebrow: 'Infrastructure', title: 'Servers', description: 'Monitor origins, capacity, and the health of your streaming fleet.' },
+  servers: { eyebrow: 'Infrastructure', title: 'Provider Lines', description: 'Provider accounts, their connection limits, health and failover order.' },
   streams: { eyebrow: 'Infrastructure', title: 'Streams', description: 'Inspect active streams and playback capacity.' },
   'stream-sources': { eyebrow: 'Infrastructure', title: 'Stream sources', description: 'Configure and manage upstream stream sources.' },
   monitoring: { eyebrow: 'Stream monitoring', title: 'Stream Monitoring', description: 'A dedicated operational workspace for this Xtreme Cable control surface.' },
@@ -746,7 +745,7 @@ function OperationalPage({ page, meta, data, isReseller, onAction, navigate, sho
   const hasItems = isResellers ? resellers.length > 0 : isContent ? filteredContent.length > 0 : false
   const actionType = isResellers ? 'reseller' : isCredits ? 'credits' : isContent ? 'content' : null
   const resolvedActionType = isResellers ? 'reseller' : isCredits ? 'credits' : isContent ? 'content' : page === 'users' ? 'user' : page === 'user-groups' ? 'group' : page === 'packages' ? 'package' : isCategory ? 'category' : isEpg ? 'epg' : isServer ? 'server' : isSource ? 'source' : null
-  const actionLabel = (isReseller && (page === 'packages' || page === 'user-groups')) ? null : isResellers ? 'Add reseller' : (isCredits && !isReseller) ? 'Transfer credits' : isMovies ? 'Add movie' : isSeries ? 'Add series' : isLiveTv ? 'Add channel' : page === 'users' ? 'Add user' : page === 'user-groups' ? 'Add group' : page === 'packages' ? 'Add package' : isCategory ? 'Add category' : isEpg ? 'Add schedule' : isServer ? 'Add server' : isSource ? 'Add source' : null
+  const actionLabel = (isReseller && (page === 'packages' || page === 'user-groups')) ? null : isResellers ? 'Add reseller' : (isCredits && !isReseller) ? 'Transfer credits' : isMovies ? 'Add movie' : isSeries ? 'Add series' : isLiveTv ? 'Add channel' : page === 'users' ? 'Add user' : page === 'user-groups' ? 'Add group' : page === 'packages' ? 'Add package' : isCategory ? 'Add category' : isEpg ? 'Add schedule' : isServer ? null : isSource ? 'Add source' : null
 
   return (
     <div className="operational-page">
@@ -810,7 +809,7 @@ function OperationalPage({ page, meta, data, isReseller, onAction, navigate, sho
           </button>
         </div>
       )}
-      {isMonitoring ? <MonitoringView activity={data.activity} trend={data.activityTrend} summary={data.summary} onExport={() => downloadCsv('stream-monitoring.csv', data.activity)} /> : isServer ? <ServersView servers={data.servers} onAdd={() => onAction('server')} onEdit={(item) => onAction({ type: 'edit', entity: 'server', item })} onDelete={(id) => onAction({ type: 'delete-server', id })} /> : page === 'analytics' ? <AnalyticsView summary={data.summary} trend={data.activityTrend} users={data.users} content={data.content} /> : page === 'integrations' ? <IntegrationsView integrations={data.integrations} onConfigure={(item) => onAction({ type: 'integration-config', item })} /> : page === 'settings' ? <SettingsView settings={data.settings} onSave={(form) => onAction({ type: 'settings', form })} /> : page === 'support' ? <SupportView requests={data.supportRequests} onSubmit={(form) => onAction({ type: 'support', form })} /> : page === 'billing' ? <BillingView invoices={data.invoices} /> : page === 'users' ? <UsersView users={data.users} resellers={resellers} packages={data.packages} groups={data.groups} onAction={onAction} onEdit={(item) => onAction({ type: 'edit', entity: 'user', item })} onDelete={(id) => onAction({ type: 'delete-user', id })} /> : page === 'expiring' ? <ExpiringUsersView users={data.users} onDelete={(id) => onAction({ type: 'delete-user', id })} /> : isResellers && hasItems ? <ResellerTable resellers={resellers} onEdit={(item) => onAction({ type: 'edit', entity: 'reseller', item })} onDelete={(id) => onAction({ type: 'delete-reseller', id })} /> : (isLiveTv || isMovies || isSeries) ? <ContentTable content={filteredContent} activePage={isLiveTv ? 'live-tv' : page} categories={data.categories} onAdd={() => onAction('content')} onToggleStatus={(item) => onAction({ type: 'toggle_content_status', item })} onEdit={(item) => onAction({ type: 'edit', entity: 'content', item })} onDelete={(id) => onAction({ type: 'delete-content', id })} /> : isCredits ? <CreditsView credits={data.summary.availableCredits || 0} transactions={data.transactions} resellers={resellers} isReseller={isReseller} onAction={() => onAction('credits')} onIssue={() => onAction('issue-credits')} /> : page === 'transactions' ? <TransactionList transactions={data.transactions} /> : page === 'commissions' ? <CommissionView transactions={data.transactions} /> : page === 'reseller-activity' ? <ActivityPage items={data.activity} scope="reseller" title="Reseller activity" description="Review partner account events and credit operations." onRefresh={refreshData} /> : page === 'streams' ? <StreamsView summary={data.summary} servers={data.servers} sources={data.sources} /> : page === 'stream-logs' ? <ActivityPage items={data.activity} scope="stream" title="Stream logs" description="Investigate source, server, and delivery events." onRefresh={refreshData} /> : page === 'user-groups' ? <ManagedList title="User groups" items={data.groups} emptyTitle="No user groups created" emptyDescription="Create a group to organize access and simplify subscriber management." action={!isReseller ? () => onAction('group') : null} actionLabel={!isReseller ? "Add group" : null} onEdit={!isReseller ? (item) => onAction({ type: 'edit', entity: 'group', item }) : null} onDelete={!isReseller ? (id) => onAction({ type: 'delete-group', id }) : null} /> : page === 'packages' ? <ManagedList title="Subscriber packages" items={data.packages} emptyTitle="No packages created" emptyDescription="Create a package to start assigning plans to subscribers." action={!isReseller ? () => onAction('package') : null} actionLabel={!isReseller ? "Add package" : null} onEdit={!isReseller ? (item) => onAction({ type: 'edit', entity: 'package', item }) : null} onDelete={!isReseller ? (id) => onAction({ type: 'delete-package', id }) : null} /> : isCategory ? <CategoriesView customCategories={data.categories} catalogCategories={data.liveCatalogCategories} onAdd={() => onAction('category')} onEdit={(item) => onAction({ type: 'edit', entity: 'category', item })} onDelete={(id) => onAction({ type: 'delete-category', id })} /> : isSource ? <ManagedList title="Stream sources" items={data.sources} emptyTitle="No stream sources configured" emptyDescription="Connect a source to start delivering content." action={() => onAction('source')} actionLabel="Add source" valueKey="url" onEdit={(item) => onAction({ type: 'edit', entity: 'source', item })} onDelete={(id) => onAction({ type: 'delete-source', id })} /> : isEpg ? <EpgList items={data.epg} onAdd={() => onAction('epg')} onEdit={(item) => onAction({ type: 'edit', entity: 'epg', item })} onDelete={(id) => onAction({ type: 'delete-epg', id })} /> : page === 'user-activity' ? <ActivityPage items={data.activity} scope="user" title="User activity" description="Review subscriber account events and operator actions that affect access." onRefresh={refreshData} /> : emptyPages.includes(page) || (!hasItems && isResellers) ? <EmptyWorkspace page={page} actionType={actionType} onAction={onAction} /> : <GenericWorkspace page={page} navigate={navigate} />}
+      {isMonitoring ? <MonitoringView activity={data.activity} trend={data.activityTrend} summary={data.summary} onExport={() => downloadCsv('stream-monitoring.csv', data.activity)} /> : isServer ? <ProviderLinesView /> : page === 'analytics' ? <AnalyticsView summary={data.summary} trend={data.activityTrend} users={data.users} content={data.content} /> : page === 'integrations' ? <IntegrationsView integrations={data.integrations} onConfigure={(item) => onAction({ type: 'integration-config', item })} /> : page === 'settings' ? <SettingsView settings={data.settings} onSave={(form) => onAction({ type: 'settings', form })} /> : page === 'support' ? <SupportView requests={data.supportRequests} onSubmit={(form) => onAction({ type: 'support', form })} /> : page === 'billing' ? <BillingView invoices={data.invoices} /> : page === 'users' ? <UsersView users={data.users} resellers={resellers} packages={data.packages} groups={data.groups} onAction={onAction} onEdit={(item) => onAction({ type: 'edit', entity: 'user', item })} onDelete={(id) => onAction({ type: 'delete-user', id })} /> : page === 'expiring' ? <ExpiringUsersView users={data.users} onDelete={(id) => onAction({ type: 'delete-user', id })} /> : isResellers && hasItems ? <ResellerTable resellers={resellers} onEdit={(item) => onAction({ type: 'edit', entity: 'reseller', item })} onDelete={(id) => onAction({ type: 'delete-reseller', id })} /> : (isLiveTv || isMovies || isSeries) ? <ContentTable content={filteredContent} activePage={isLiveTv ? 'live-tv' : page} categories={data.categories} onAdd={() => onAction('content')} onToggleStatus={(item) => onAction({ type: 'toggle_content_status', item })} onEdit={(item) => onAction({ type: 'edit', entity: 'content', item })} onDelete={(id) => onAction({ type: 'delete-content', id })} /> : isCredits ? <CreditsView credits={data.summary.availableCredits || 0} transactions={data.transactions} resellers={resellers} isReseller={isReseller} onAction={() => onAction('credits')} onIssue={() => onAction('issue-credits')} /> : page === 'transactions' ? <TransactionList transactions={data.transactions} /> : page === 'commissions' ? <CommissionView transactions={data.transactions} /> : page === 'reseller-activity' ? <ActivityPage items={data.activity} scope="reseller" title="Reseller activity" description="Review partner account events and credit operations." onRefresh={refreshData} /> : page === 'streams' ? <StreamsView summary={data.summary} servers={data.servers} sources={data.sources} /> : page === 'stream-logs' ? <ActivityPage items={data.activity} scope="stream" title="Stream logs" description="Investigate source, server, and delivery events." onRefresh={refreshData} /> : page === 'user-groups' ? <ManagedList title="User groups" items={data.groups} emptyTitle="No user groups created" emptyDescription="Create a group to organize access and simplify subscriber management." action={!isReseller ? () => onAction('group') : null} actionLabel={!isReseller ? "Add group" : null} onEdit={!isReseller ? (item) => onAction({ type: 'edit', entity: 'group', item }) : null} onDelete={!isReseller ? (id) => onAction({ type: 'delete-group', id }) : null} /> : page === 'packages' ? <ManagedList title="Subscriber packages" items={data.packages} emptyTitle="No packages created" emptyDescription="Create a package to start assigning plans to subscribers." action={!isReseller ? () => onAction('package') : null} actionLabel={!isReseller ? "Add package" : null} onEdit={!isReseller ? (item) => onAction({ type: 'edit', entity: 'package', item }) : null} onDelete={!isReseller ? (id) => onAction({ type: 'delete-package', id }) : null} /> : isCategory ? <CategoriesView customCategories={data.categories} catalogCategories={data.liveCatalogCategories} onAdd={() => onAction('category')} onEdit={(item) => onAction({ type: 'edit', entity: 'category', item })} onDelete={(id) => onAction({ type: 'delete-category', id })} /> : isSource ? <ManagedList title="Stream sources" items={data.sources} emptyTitle="No stream sources configured" emptyDescription="Connect a source to start delivering content." action={() => onAction('source')} actionLabel="Add source" valueKey="url" onEdit={(item) => onAction({ type: 'edit', entity: 'source', item })} onDelete={(id) => onAction({ type: 'delete-source', id })} /> : isEpg ? <EpgList items={data.epg} onAdd={() => onAction('epg')} onEdit={(item) => onAction({ type: 'edit', entity: 'epg', item })} onDelete={(id) => onAction({ type: 'delete-epg', id })} /> : page === 'user-activity' ? <ActivityPage items={data.activity} scope="user" title="User activity" description="Review subscriber account events and operator actions that affect access." onRefresh={refreshData} /> : emptyPages.includes(page) || (!hasItems && isResellers) ? <EmptyWorkspace page={page} actionType={actionType} onAction={onAction} /> : <GenericWorkspace page={page} navigate={navigate} />}
     </div>
   )
 }
@@ -1137,8 +1136,98 @@ function MonitoringView({ activity = [], trend = [], summary = {}, onExport }) {
   return <><div className="monitor-toolbar"><div><CalendarDays size={15} />Live activity <span>— {streamEvents.length} recorded events</span></div><div><span className="muted-label">{summary.operationalServers || 0} operational servers</span><button className="primary-button small-button" onClick={onExport}><Download size={14} />Export</button></div></div><div className="monitor-grid"><div className="chart-panel panel"><span className="section-kicker">STREAM MONITORING SIGNAL</span><div className="chart-area"><div className="chart-grid-lines" />{trend.some((item) => Number(item.streamEvents) > 0) && <div className="activity-signal">{trend.map((item) => <i key={item.date} title={`${item.date}: ${item.streamEvents} stream events`} style={{ height: `${Math.max(8, Math.min(92, Number(item.streamEvents) * 12))}%` }} />)}</div>}<div className="chart-labels">{trend.map((item) => <span key={item.date}>{String(item.date).slice(5)}</span>)}</div></div></div><div className="panel summary-panel"><span className="section-kicker">SUMMARY</span><div className="summary-list"><div><span>Observed events</span><strong>{streamEvents.length}</strong></div><div><span>Operational servers</span><strong>{summary.operationalServers || 0}</strong></div><div><span>Activity coverage</span><strong>{trend.reduce((total, item) => total + Number(item.total || 0), 0)} records</strong></div><div><span>Last recorded event</span><strong>{streamEvents[0] ? formatDate(streamEvents[0].createdAt) : 'Not yet'}</strong></div></div></div></div></>
 }
 
-function ServersView({ servers, onAdd, onEdit, onDelete }) {
-  return <div className="server-cards">{servers.map((server) => <div className="server-card" key={server.id}><div className="server-card-header"><span className="server-icon"><Server size={18} /></span><div><span className={`status-badge ${server.status !== 'operational' ? 'status-warning' : ''}`}><i />{server.status}</span><button className="table-more" onClick={() => onEdit(server)} aria-label={`Edit ${server.name}`}><Pencil size={14} /></button><button className="table-more danger-action" onClick={() => onDelete(server.id)} aria-label={`Delete ${server.name}`}><X size={15} /></button></div></div><h3>{server.name}</h3><p>{server.host}</p><div className="server-stat"><span>Capacity</span><strong>{server.capacity}%</strong></div><div className="progress"><i style={{ width: `${server.capacity}%` }} /></div></div>)}<div className="server-card add-server-card"><span className="add-circle"><Plus size={18} /></span><h3>Add a server</h3><p>Connect an origin to expand your delivery network.</p><button className="outline-button" onClick={onAdd}>Configure server <ArrowRight size={14} /></button></div></div>
+const EMPTY_LINE = { name: '', base_url: '', username: '', password: '', max_connections: 1, priority: 100, weight: 1, enabled: false, notes: '' }
+
+function ProviderLinesView() {
+  const [state, setState] = useState({ loading: true, error: '', items: [], failures: [], usingLines: false })
+  const [editing, setEditing] = useState(null)
+  const [busy, setBusy] = useState(null)
+  const [notice, setNotice] = useState('')
+
+  async function load() {
+    try {
+      const res = await apiRequest('/api/provider-lines')
+      setState({ loading: false, error: '', items: res.items || [], failures: res.recent_failures || [], usingLines: !!res.using_lines })
+    } catch (error) {
+      setState((s) => ({ ...s, loading: false, error: error.message }))
+    }
+  }
+  useEffect(() => { load(); const t = setInterval(load, 15000); return () => clearInterval(t) }, [])
+
+  async function act(id, fn, message) {
+    setBusy(id); setNotice('')
+    try { await fn(); if (message) setNotice(message); await load() } catch (error) { setNotice(error.message) } finally { setBusy(null) }
+  }
+  const toggle = (line) => act(line.id, () => apiRequest(`/api/provider-lines/${line.id}`, { method: 'PATCH', body: JSON.stringify({ enabled: !line.enabled }) }), `${line.name} ${line.enabled ? 'disabled' : 'enabled'}.`)
+  const check = (line) => act(line.id, () => apiRequest(`/api/provider-lines/${line.id}/check`, { method: 'POST' }), `Health check of ${line.name} finished.`)
+  const remove = (line) => { if (window.confirm(`Remove provider line "${line.name}"? Its catalogue mapping is removed too.`)) act(line.id, () => fetch(`/api/provider-lines/${line.id}`, { method: 'DELETE', credentials: 'include', headers: { Accept: 'application/json' } }).then((r) => { if (!r.ok) throw new Error('The line could not be removed.') }), `${line.name} removed.`) }
+  const names = Object.fromEntries(state.items.map((l) => [l.id, l.name]))
+
+  return <div className="provider-lines">
+    <div className="toolbar"><div><span className="section-kicker">PROVIDER ACCOUNTS</span><h2>Provider lines</h2><p className="muted-label">{state.usingLines ? 'Streams are served by the enabled lines below; each line has its own connection limit.' : 'No line is enabled: streams use the provider configured on the server (.env).'}</p></div><div className="toolbar-actions"><button className="outline-button" onClick={load}><RefreshCw size={14} />Refresh</button><button className="primary-button" onClick={() => setEditing({ ...EMPTY_LINE })}><Plus size={14} />Add provider line</button></div></div>
+    {notice && <div className="form-note">{notice}</div>}
+    {state.error ? <div className="activity-error"><AlertCircle size={15} /><span>{state.error}</span></div> : state.loading ? <div className="activity-loading"><RefreshCw size={17} />Loading provider lines…</div> : !state.items.length ? <EmptyState icon={Server} title="No provider lines" description="Add a provider account to serve streams through it. Credentials are stored encrypted and never shown again." action={{ label: 'Add provider line', onClick: () => setEditing({ ...EMPTY_LINE }) }} /> :
+    <div className="server-cards">{state.items.map((line) => {
+      const max = Math.max(1, Number(line.max_connections || 1))
+      const pct = Math.round(Math.min(1, Number(line.active_connections || 0) / max) * 100)
+      const health = line.enabled ? (line.health_status || 'unknown') : 'disabled'
+      return <div className="server-card" key={line.id}>
+        <div className="server-card-header"><span className="server-icon"><Server size={18} /></span><div>
+          <span className={`status-badge ${health !== 'healthy' ? 'status-warning' : ''}`}><i />{health}{line.cooling_down ? ' · cooling down' : ''}</span>
+          <button className="table-more" onClick={() => setEditing({ ...line, username: '', password: '' })} aria-label={`Edit ${line.name}`}><Pencil size={14} /></button>
+          <button className="table-more danger-action" disabled={busy === line.id} onClick={() => remove(line)} aria-label={`Delete ${line.name}`}><X size={15} /></button>
+        </div></div>
+        <h3>{line.name}{line.is_primary ? ' · primary' : ''}</h3>
+        <p>{line.base_url} · user {line.username_hint || '—'}</p>
+        <div className="server-stat"><span>Connections</span><strong>{line.active_connections}/{max}</strong></div>
+        <div className="progress"><i style={{ width: `${pct}%` }} /></div>
+        <div className="server-stat"><span>Latency</span><strong>{line.health_latency_ms != null ? `${line.health_latency_ms} ms` : '—'}</strong></div>
+        <div className="server-stat"><span>Last check</span><strong>{formatRelativeOrDate(line.last_checked_at)}</strong></div>
+        <div className="server-stat"><span>Priority / weight</span><strong>{line.priority} / {line.weight}</strong></div>
+        <div className="server-stat"><span>Sessions 24h (failed)</span><strong>{line.sessions_24h} ({line.failed_24h})</strong></div>
+        <div className="server-stat"><span>Catalogue</span><strong>{line.catalogue?.movie || 0} movies · {line.catalogue?.live || 0} live</strong></div>
+        {line.provider_max_connections != null && <div className="server-stat"><span>Provider reports</span><strong>{line.provider_active_connections ?? '?'}/{line.provider_max_connections} · expires {formatDate(line.provider_expires_at)}</strong></div>}
+        {line.health_message && <p className="muted-label">Last result: {line.health_message}</p>}
+        <div className="toolbar-actions"><button className="outline-button" disabled={busy === line.id} onClick={() => check(line)}><Activity size={14} />Check now</button><button className="outline-button" disabled={busy === line.id} onClick={() => toggle(line)}>{line.enabled ? 'Disable' : 'Enable'}</button></div>
+      </div>
+    })}</div>}
+    {state.failures.length > 0 && <div className="data-panel"><div className="toolbar"><div><span className="section-kicker">LAST 20</span><h2>Recent stream failures</h2></div></div><div className="table-wrap"><table><thead><tr><th>Line</th><th>Type</th><th>Outcome</th><th>Reason</th><th>When</th></tr></thead><tbody>{state.failures.map((f) => <tr key={f.id}><td>{names[f.provider_line_id] || '—'}</td><td>{f.kind}</td><td>{f.outcome}</td><td>{f.failure_reason}{f.upstream_status ? ` (${f.upstream_status})` : ''}</td><td>{formatDateTime(f.started_at)}</td></tr>)}</tbody></table></div></div>}
+    {editing && <ProviderLineModal line={editing} onClose={() => setEditing(null)} onSaved={(msg) => { setEditing(null); setNotice(msg); load() }} />}
+  </div>
+}
+
+function ProviderLineModal({ line, onClose, onSaved }) {
+  const isEdit = !!line.id
+  const [form, setForm] = useState({ name: line.name || '', base_url: line.base_url || '', username: '', password: '', max_connections: line.max_connections ?? 1, priority: line.priority ?? 100, weight: line.weight ?? 1, enabled: !!line.enabled, notes: line.notes || '' })
+  const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
+  const update = (key, value) => setForm((f) => ({ ...f, [key]: value }))
+
+  async function submit(event) {
+    event.preventDefault(); setError(''); setSaving(true)
+    const body = { ...form, max_connections: Number(form.max_connections), priority: Number(form.priority), weight: Number(form.weight) }
+    if (isEdit) { if (!body.username) delete body.username; if (!body.password) delete body.password } // blank keeps the stored value
+    try {
+      await apiRequest(isEdit ? `/api/provider-lines/${line.id}` : '/api/provider-lines', { method: isEdit ? 'PUT' : 'POST', body: JSON.stringify(body) })
+      setForm((f) => ({ ...f, password: '' }))
+      onSaved(isEdit ? `${body.name} saved.` : `${body.name} added${body.enabled ? '' : ' (disabled: enable it when ready)'}.`)
+    } catch (err) { setError(err.message) } finally { setSaving(false) }
+  }
+
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}><div className="modal-card"><div className="modal-header"><div><span className="section-kicker">MASTER CONSOLE</span><h2>{isEdit ? `Edit ${line.name}` : 'Add provider line'}</h2><p>One provider account. Credentials are stored encrypted and are never displayed again.</p></div><button className="close-button" onClick={onClose}><X size={17} /></button></div>
+    <form onSubmit={submit} autoComplete="off">
+      <label>Name<input required value={form.name} onChange={(e) => update('name', e.target.value)} /></label>
+      <label>Provider address (scheme, host, port)<input required placeholder="http://provider.example:8080" value={form.base_url} onChange={(e) => update('base_url', e.target.value)} /></label>
+      <label>Username{isEdit && <small> (stored: {line.username_hint || '—'}; leave blank to keep)</small>}<input required={!isEdit} autoComplete="off" value={form.username} onChange={(e) => update('username', e.target.value)} /></label>
+      <label>Password{isEdit && <small> (leave blank to keep the stored password)</small>}<input required={!isEdit} type="password" autoComplete="new-password" value={form.password} onChange={(e) => update('password', e.target.value)} /></label>
+      <label>Max simultaneous connections (the provider's limit for this account)<input type="number" min="1" max="1000" required value={form.max_connections} onChange={(e) => update('max_connections', e.target.value)} /></label>
+      <label>Priority (lower is preferred)<input type="number" min="0" value={form.priority} onChange={(e) => update('priority', e.target.value)} /></label>
+      <label>Weight (higher is preferred on ties)<input type="number" min="1" max="1000" value={form.weight} onChange={(e) => update('weight', e.target.value)} /></label>
+      <label className="checkbox-row"><input type="checkbox" checked={form.enabled} onChange={(e) => update('enabled', e.target.checked)} /> Enabled (serve streams through this line)</label>
+      <label>Notes<textarea value={form.notes} onChange={(e) => update('notes', e.target.value)} /></label>
+      {error && <div className="form-error"><AlertCircle size={14} />{error}</div>}
+      <div className="modal-actions"><button type="button" className="outline-button" onClick={onClose}>Cancel</button><button type="submit" className="primary-button" disabled={saving}>{isEdit ? 'Save changes' : 'Add line'}<ArrowRight size={15} /></button></div>
+    </form></div></div>
 }
 
 function AnalyticsView({ summary = {}, trend = [], users = [], content = [] }) {
