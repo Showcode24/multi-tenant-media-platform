@@ -37,6 +37,14 @@ return [
 
     // Upstream IPTV (Xtream Codes) provider. Used only when all three are set;
     // otherwise the active Stream Source / built-in default is used.
+    // Failed-login limits (App\Http\Middleware\ThrottleFailedLogins). decay = window in seconds.
+    'login_throttle' => [
+        'enabled' => (bool) env('LOGIN_THROTTLE_ENABLED', true),
+        'console' => ['per_user' => (int) env('LOGIN_THROTTLE_CONSOLE_PER_USER', 5), 'per_ip' => (int) env('LOGIN_THROTTLE_CONSOLE_PER_IP', 20), 'decay' => 900],
+        'xtream' => ['per_user' => (int) env('LOGIN_THROTTLE_XTREAM_PER_USER', 10), 'per_ip' => (int) env('LOGIN_THROTTLE_XTREAM_PER_IP', 60), 'decay' => 600],
+        'stream' => ['per_user' => (int) env('LOGIN_THROTTLE_STREAM_PER_USER', 20), 'per_ip' => (int) env('LOGIN_THROTTLE_STREAM_PER_IP', 120), 'decay' => 600],
+    ],
+
     'xtream' => [
         'host' => env('XTREAM_HOST'),
         'username' => env('XTREAM_USERNAME'),

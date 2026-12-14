@@ -14,6 +14,8 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware): void {
+        // Failed-login limits for the console, player_api/M3U/XMLTV and playback URLs (selected by path).
+        $middleware->append(\App\Http\Middleware\ThrottleFailedLogins::class);
         $middleware->validateCsrfTokens(except: [
             'api/*',
             'player_api.php',
