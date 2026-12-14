@@ -1,0 +1,36 @@
+{
+ "content_type": "application/json",
+ "json": {
+  "server_info": {
+   "https_port": "443",
+   "port": "{app_port}",
+   "rtmp_port": "8888",
+   "server_protocol": "http",
+   "time_now": "{clock}",
+   "timestamp_now": "{clock}",
+   "timezone": "UTC",
+   "url": "127.0.0.1"
+  },
+  "user_info": {
+   "active_cons": "0",
+   "allowed_output_formats": [
+    "m3u8",
+    "ts",
+    "rtmp",
+    "mp4",
+    "mkv",
+    "avi"
+   ],
+   "auth": 1,
+   "created_at": "{clock}",
+   "exp_date": "1893456000",
+   "is_trial": "0",
+   "max_connections": "1",
+   "message": "Welcome to XTREME CABLE",
+   "password": "viewerpw",
+   "status": "Active",
+   "username": "viewer"
+  }
+ },
+ "status": 200
+}

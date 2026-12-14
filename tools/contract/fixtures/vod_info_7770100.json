@@ -1,0 +1,20 @@
+{
+ "content_type": "application/json",
+ "json": {
+  "info": {
+   "duration": "00:02:00",
+   "duration_secs": 120,
+   "name": "Primary Only",
+   "plot": "Fixture plot.",
+   "releasedate": "2019-01-01"
+  },
+  "movie_data": {
+   "added": "1700000000",
+   "category_id": "1",
+   "container_extension": "mp4",
+   "name": "Primary Only (2019)",
+   "stream_id": 7770100
+  }
+ },
+ "status": 200
+}

@@ -1,0 +1,16 @@
+{
+ "content_type": "application/json",
+ "json": [
+  {
+   "category_id": "7",
+   "cover": "",
+   "last_modified": "1700000000",
+   "name": "Fixture Series",
+   "num": 1,
+   "plot": "Fixture.",
+   "rating": "8",
+   "series_id": 501
+  }
+ ],
+ "status": 200
+}

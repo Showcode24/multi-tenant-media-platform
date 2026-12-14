@@ -1,0 +1,28 @@
+[
+ {
+  "num": 1,
+  "name": "Shared Film (2020)",
+  "stream_type": "movie",
+  "stream_id": 7770200,
+  "stream_icon": "",
+  "rating": "7",
+  "added": "1700000000",
+  "category_id": "1",
+  "container_extension": "mkv",
+  "custom_sid": "",
+  "direct_source": ""
+ },
+ {
+  "num": 2,
+  "name": "Primary Only (2019)",
+  "stream_type": "movie",
+  "stream_id": 7770100,
+  "stream_icon": "",
+  "rating": "6",
+  "added": "1700000000",
+  "category_id": "1",
+  "container_extension": "mp4",
+  "custom_sid": "",
+  "direct_source": ""
+ }
+]

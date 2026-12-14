@@ -1,0 +1,16 @@
+{
+ "content_type": "application/json",
+ "json": [
+  {
+   "category_id": "1",
+   "category_name": "Movies",
+   "parent_id": 0
+  },
+  {
+   "category_id": "990001",
+   "category_name": "More titles",
+   "parent_id": 0
+  }
+ ],
+ "status": 200
+}

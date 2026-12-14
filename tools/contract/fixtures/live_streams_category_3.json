@@ -1,0 +1,20 @@
+{
+ "content_type": "application/json",
+ "json": [
+  {
+   "added": "1700000000",
+   "category_id": "3",
+   "custom_sid": "",
+   "direct_source": "",
+   "epg_channel_id": "news.hd",
+   "name": "News HD",
+   "num": 1,
+   "stream_icon": "",
+   "stream_id": 8880001,
+   "stream_type": "live",
+   "tv_archive": 1,
+   "tv_archive_duration": 7
+  }
+ ],
+ "status": 200
+}
