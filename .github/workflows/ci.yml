@@ -73,14 +73,15 @@ jobs:
             echo "DB_DATABASE=xc_test"; echo "DB_USERNAME=root"; echo "DB_PASSWORD="
           } >> "$GITHUB_ENV"
       - name: PHPUnit
+        # A dead proxy for every outbound request. Workflow env names are case-insensitive, so the upper-case
+        # variants are exported in the script.
         env:
           http_proxy: http://127.0.0.1:9
           https_proxy: http://127.0.0.1:9
-          HTTP_PROXY: http://127.0.0.1:9
-          HTTPS_PROXY: http://127.0.0.1:9
           no_proxy: 127.0.0.1,localhost
-          NO_PROXY: 127.0.0.1,localhost
-        run: php -d memory_limit=1G vendor/bin/phpunit
+        run: |
+          export HTTP_PROXY="$http_proxy" HTTPS_PROXY="$https_proxy" NO_PROXY="$no_proxy" ALL_PROXY="$http_proxy"
+          php -d memory_limit=1G vendor/bin/phpunit
 
   harness-and-contract:
     name: Fake-provider self-test and API contract
