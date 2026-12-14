@@ -80,6 +80,12 @@ class AuthController extends Controller
             })->first();
 
             if ($user && $this->safeCheckPassword($password, $user->password)) {
+                // Opt-in two-factor login (Phase 1): password accepted, the code is checked at /api/v1/two-factor/challenge.
+                if ($user->two_factor_confirmed_at) {
+                    $request->session()->put(\App\Http\Controllers\V1\TwoFactorController::PENDING, ['id' => $user->id, 'at' => now()->timestamp, 'remember' => true]);
+
+                    return response()->json(['authenticated' => false, 'two_factor_required' => true]);
+                }
                 Auth::login($user, true);
                 $request->session()->forget('reseller_id');
                 $request->session()->regenerate();

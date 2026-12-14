@@ -57,7 +57,7 @@ class ThrottleFailedLogins
     private function kind(Request $request): ?string
     {
         $path = preg_replace('#^public/#', '', trim($request->path(), '/'));
-        if ($path === 'api/login' || $path === 'api/v1/login') {
+        if ($path === 'api/login' || $path === 'api/v1/login' || $path === 'api/v1/two-factor/challenge') {
             return 'console';
         }
         if (preg_match('#^(player_api(\.php)?|get(\.php)?|xmltv(\.php)?)$#', $path)) {

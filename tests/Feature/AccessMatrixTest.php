@@ -23,7 +23,7 @@ class AccessMatrixTest extends TestCase
 {
     use RefreshDatabase;
 
-    private const PUBLIC = ['api/session', 'api/login', 'api/logout'];
+    private const PUBLIC = ['api/session', 'api/login', 'api/logout', 'api/v1/two-factor/challenge'];
 
     /** @return array<int, array{method: string, uri: string, roles: string[]}> */
     private function consoleRoutes(): array
