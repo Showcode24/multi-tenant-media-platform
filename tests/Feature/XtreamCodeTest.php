@@ -74,6 +74,9 @@ class XtreamCodeTest extends TestCase
     public function test_timeshift_redirect(): void
     {
         config(['services.xtream.allow_redirect' => true]); // this test checks the opt-in redirect
+        // A (made-up, unreachable) provider: with none configured the route now answers 404 instead of
+        // redirecting to a host-less URL. The redirect itself never contacts the provider.
+        config(['services.xtream.default_host' => 'http://127.0.0.1:9', 'services.xtream.default_username' => 'redirtest', 'services.xtream.default_password' => 'redirpass']);
         $subscriber = Subscriber::create([
             'name' => 'Catchup User',
             'username' => 'catchupuser',
@@ -91,6 +94,9 @@ class XtreamCodeTest extends TestCase
     public function test_movie_redirect(): void
     {
         config(['services.xtream.allow_redirect' => true]); // this test checks the opt-in redirect
+        // A (made-up, unreachable) provider: with none configured the route now answers 404 instead of
+        // redirecting to a host-less URL. The redirect itself never contacts the provider.
+        config(['services.xtream.default_host' => 'http://127.0.0.1:9', 'services.xtream.default_username' => 'redirtest', 'services.xtream.default_password' => 'redirpass']);
         $subscriber = Subscriber::create([
             'name' => 'Movie User',
             'username' => 'movieuser',

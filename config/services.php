@@ -60,6 +60,38 @@ return [
             'metadata_ttl' => (int) env('XTREAM_GATE_METADATA_TTL', 21600),
             'metadata_cooloff' => (int) env('XTREAM_GATE_METADATA_COOLOFF', 3600),
         ],
+
+        // Connection limit of the legacy .env provider (used only while no provider line is enabled).
+        'max_connections' => (int) env('XTREAM_MAX_CONNECTIONS', 1),
+        // Connection limit for direct content-item URLs that belong to no known provider account.
+        'direct_max_connections' => (int) env('XTREAM_DIRECT_MAX_CONNECTIONS', 1),
+
+        // Provider-line failover: only before the first byte reaches the player.
+        'failover' => [
+            'max_candidates' => (int) env('XTREAM_FAILOVER_MAX_CANDIDATES', 3),   // lines tried per request
+            'cooldown_seconds' => (int) env('XTREAM_FAILOVER_COOLDOWN_SECONDS', 60), // deprioritise a failed line
+            'sticky_seconds' => (int) env('XTREAM_STICKY_SECONDS', 21600),        // player+title stays on its line
+        ],
+
+        // Scheduled provider health checks (php artisan providers:health-check).
+        'health' => [
+            'unhealthy_after' => (int) env('XTREAM_HEALTH_UNHEALTHY_AFTER', 2),
+            'connect_timeout' => (int) env('XTREAM_HEALTH_CONNECT_TIMEOUT', 8),
+            'timeout' => (int) env('XTREAM_HEALTH_TIMEOUT', 15),
+        ],
+
+        // Shared catalogue (php artisan providers:sync-catalogue).
+        'catalogue' => [
+            'auto_sync' => (bool) env('XTREAM_CATALOGUE_AUTO_SYNC', true),
+            'download_timeout' => (int) env('XTREAM_CATALOGUE_DOWNLOAD_TIMEOUT', 600),
+            'synthetic_category_ids' => ['movie' => '990001', 'live' => '990002'],
+        ],
+
+        // stream_sessions statistics (php artisan providers:prune-sessions keeps `keep_days`).
+        'sessions' => [
+            'enabled' => (bool) env('XTREAM_SESSIONS_ENABLED', true),
+            'keep_days' => (int) env('XTREAM_SESSIONS_KEEP_DAYS', 30),
+        ],
     ],
 
 ];

@@ -183,16 +183,3 @@ class ProviderSecurityRoutingTest extends TestCase
         $this->assertSame('', $streams[0]['direct_source']);
     }
 }
-
-/** Records where a playback request would be sent instead of streaming (proxyStream ends the process). */
-class CapturingXtreamController extends XtreamCodeController
-{
-    public static array $captured = [];
-
-    protected function proxyStream($targetUrl, string $defaultContentType = 'video/mp2t', $request = null, ?string $streamId = null, ?string $contextType = null, $subscriber = null, int $attempt = 1, ?string $routeKind = null)
-    {
-        self::$captured[] = ['target' => $targetUrl, 'streamId' => $streamId, 'contextType' => $contextType, 'subscriber' => $subscriber, 'routeKind' => $routeKind];
-
-        return response('captured', 200);
-    }
-}

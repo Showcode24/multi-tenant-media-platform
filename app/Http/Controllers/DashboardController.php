@@ -12,6 +12,7 @@ use App\Models\CreditTransaction;
 use App\Models\EpgSchedule;
 use App\Models\Package;
 use App\Models\Reseller;
+use App\Models\ProviderLine;
 use App\Models\Server;
 use App\Models\StreamSource;
 use App\Models\Subscriber;
@@ -172,9 +173,10 @@ class DashboardController extends Controller
             $availableCredits = $currentReseller ? $currentReseller->credits : 0;
             $liveChannels = ContentItem::where('content_type', 'live_tv')->where('status', 'active')->count();
             $resellerAccounts = 0;
-            $operationalServers = Server::where('status', 'operational')->count();
-            $totalServers = Server::count();
-            $activeSources = StreamSource::where('status', 'active')->count();
+            // Infrastructure counts are for master operators only.
+            $operationalServers = 0;
+            $totalServers = 0;
+            $activeSources = 0;
             $resellers = collect();
             // Resellers never receive provider infrastructure or upstream URLs (they can carry credentials).
             $content = ContentItem::orderBy('created_at', 'desc')->get()->makeHidden(['stream_url', 'streamUrl', 'source']);
@@ -194,8 +196,15 @@ class DashboardController extends Controller
             $availableCredits = $issued - $used;
             $liveChannels = ContentItem::where('content_type', 'live_tv')->where('status', 'active')->count();
             $resellerAccounts = Reseller::where('status', 'active')->count();
-            $operationalServers = Server::where('status', 'operational')->count();
-            $totalServers = Server::count();
+            // Health comes from real provider-line checks; the legacy Server rows (statuses typed by hand)
+            // are only used while no provider line exists.
+            if (ProviderLine::where('enabled', true)->exists()) {
+                $operationalServers = ProviderLine::where('enabled', true)->where('health_status', ProviderLine::HEALTH_HEALTHY)->count();
+                $totalServers = ProviderLine::where('enabled', true)->count();
+            } else {
+                $operationalServers = Server::where('status', 'operational')->count();
+                $totalServers = Server::count();
+            }
             $activeSources = StreamSource::where('status', 'active')->count();
             $groups = UserGroup::withCount('subscribers as member_count')->orderBy('created_at', 'desc')->get();
             $packages = Package::orderBy('created_at', 'desc')->get();
