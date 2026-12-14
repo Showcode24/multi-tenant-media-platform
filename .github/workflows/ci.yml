@@ -1,0 +1,115 @@
+# Continuous integration for the backend rebuild (BACKEND_REBUILD_DESIGN.md §12 and §14, phase 0).
+# Every job is local to the runner: no job reaches a real IPTV provider, Hostinger or any production system,
+# and no job needs a secret.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # Empty provider settings and a dead proxy: tests can never reach a real provider.
+  XTREAM_HOST: ""
+  XTREAM_USERNAME: ""
+  XTREAM_PASSWORD: ""
+  XTREAM_DEFAULT_HOST: ""
+  XTREAM_DEFAULT_USERNAME: ""
+  XTREAM_DEFAULT_PASSWORD: ""
+  XTREAM_HLS_HOST: ""
+  XTREAM_SEED_SOURCE_URL: ""
+  XTREAM_ALLOW_REDIRECT: "false"
+
+jobs:
+  secret-scan:
+    name: Secret scan (full history)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks
+        run: |
+          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz | tar -xz gitleaks
+          ./gitleaks version
+      - name: Scan every commit
+        # --redact: a finding is reported by file and line, never by value. Reviewed false positives: .gitleaksignore.
+        run: ./gitleaks git --redact=100 --no-banner --verbose .
+
+  php-tests:
+    name: PHPUnit (${{ matrix.db }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        db: [sqlite, mysql]
+    services:
+      mysql:
+        image: ${{ matrix.db == 'mysql' && 'mysql:8.4' || '' }}
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+          MYSQL_DATABASE: xc_test
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1" --health-interval=5s --health-timeout=5s --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: curl, mbstring, pdo_sqlite, pdo_mysql, sqlite3
+          coverage: none
+      - name: Install PHP dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist
+      - name: Test-only application key
+        run: echo "APP_KEY=base64:$(openssl rand -base64 32)" >> "$GITHUB_ENV"
+      - name: Use MySQL
+        if: matrix.db == 'mysql'
+        run: |
+          {
+            echo "DB_CONNECTION=mysql"; echo "DB_HOST=127.0.0.1"; echo "DB_PORT=3306"
+            echo "DB_DATABASE=xc_test"; echo "DB_USERNAME=root"; echo "DB_PASSWORD="
+          } >> "$GITHUB_ENV"
+      - name: PHPUnit
+        env:
+          http_proxy: http://127.0.0.1:9
+          https_proxy: http://127.0.0.1:9
+          HTTP_PROXY: http://127.0.0.1:9
+          HTTPS_PROXY: http://127.0.0.1:9
+          no_proxy: 127.0.0.1,localhost
+          NO_PROXY: 127.0.0.1,localhost
+        run: php -d memory_limit=1G vendor/bin/phpunit
+
+  harness-and-contract:
+    name: Fake-provider self-test and API contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: curl, mbstring, pdo_sqlite, sqlite3
+          coverage: none
+      - name: Install PHP dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist
+      - name: Fake provider self-test
+        run: python -I tools/streaming-test-harness/selftest.py
+      - name: Subscriber API contract (16 endpoints)
+        run: python -I tools/contract/run.py --php php
+
+  frontend:
+    name: Admin console build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - run: npm run build
