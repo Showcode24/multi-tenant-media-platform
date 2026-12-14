@@ -6,7 +6,7 @@
 | Date | 2026-12-14 |
 | Readers | The project owner and the engineers who build the new backend |
 | Based on | The current Laravel backend, the reports from Phase 2B to 2E, the server infrastructure audit, and the multi-provider implementation (`feature/provider-lines`, `MULTI_PROVIDER_IMPLEMENTATION_REPORT.md`) |
-| Decisions needed | §15. Open: D1 (technology), D2 (hosting), D4 (provider accounts), D5 (catalogue matching). Decided: D3 MySQL, D6 keep this repository. |
+| Decisions needed | §15. Open: D2 (hosting), D4 (provider accounts), D5 (catalogue matching). Decided: D1 Laravel + Go Edge, D3 MySQL, D6 keep this repository. |
 
 The current system is not going live. This document describes what replaces it. It keeps everything that was proven to work: the connection gate, per-provider limits, failover only before the first byte, encrypted provider accounts and the shared catalogue. It fixes what cannot be fixed inside the current structure.
 
@@ -399,7 +399,7 @@ New scenarios:
 
 | Phase | Content | Exit criteria |
 |---|---|---|
-| 0 | Remaining decisions (D1, D2, D4, D5). CI in this repository with secret scanning, the fake-provider harness and contract-test fixtures. Rotate the credentials that appeared in the repository history. | Decisions recorded; harness runs in CI |
+| 0 | Remaining decisions (D2, D4, D5; D1 decided). CI in this repository with secret scanning, the fake-provider harness and contract-test fixtures. Rotate the credentials that appeared in the repository history. | Decisions recorded; harness runs in CI |
 | 1 | Data model and migrations; Control API for auth, subscribers, resellers, credits, packages, groups and categories; the admin UI connected to it | Admin and reseller features at parity (§3.3), with isolation tests passing |
 | 2 | Edge, single line: leases, handover, ranges, metadata, live, timeshift, scrubbing | Phase 2D scenarios plus E-R2, E-R3 and E-R6 pass |
 | 3 | Provider lines, selection, failover, binding, health, catalogue sync, signed HLS | Multi-provider scenarios E-S0 to E-S12 plus E-R1, E-R4 and E-R5 pass |
@@ -411,7 +411,7 @@ New scenarios:
 
 | # | Decision | Options | Recommendation |
 |---|---|---|---|
-| D1 | Technology | (a) Laravel for the Control API and Workers + **Go** for the Edge; (b) everything in Go; (c) everything in Node.js | **(a).** Laravel keeps the current team knowledge and much of the admin logic, in this repository. Go handles thousands of long streams per instance with little memory, and has mature Redis and HTTP clients. Under (b) or (c) the admin logic is rewritten too. |
+| D1 | Technology | (a) Laravel for the Control API and Workers + **Go** for the Edge; (b) everything in Go; (c) everything in Node.js | **Decided: (a) Laravel + Go Edge** (2026-12-14). The Control API, Workers and admin logic stay in Laravel in this repository; the Edge is a Go service in `edge/` of this repository. |
 | D2 | Hosting | Shared hosting (Hostinger) / VPS / cloud VM with a managed database and Redis | A **VPS or cloud VM** for the Edge (required, §11). Choose by egress price. |
 | D3 | Database | — | **Decided: MySQL** (2026-12-14). All migrations are tested on MySQL; the current suite already runs on MySQL 9.7.4. |
 | D4 | Which provider accounts, and their limits | — | Operations decision; not decided in code. Account 2 is not assumed to be the default. |
