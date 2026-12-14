@@ -38,7 +38,7 @@ class XtreamUpstreamConfigTest extends TestCase
 
     private function setEnvConfig(?string $host, ?string $user, ?string $pass): void
     {
-        config(['services.xtream' => ['host' => $host, 'username' => $user, 'password' => $pass]]);
+        config(['services.xtream.host' => $host, 'services.xtream.username' => $user, 'services.xtream.password' => $pass]);
     }
 
     private function addStreamSource(): void
@@ -117,6 +117,7 @@ class XtreamUpstreamConfigTest extends TestCase
 
     public function test_movie_stream_url_is_built_from_environment_values(): void
     {
+        config(['services.xtream.allow_redirect' => true]); // this test checks the opt-in redirect
         $this->setEnvConfig('http://127.0.0.1:9', 'envuser', 'envpass');
         Subscriber::create([
             'name' => 'Env User', 'username' => 'envsub', 'password' => Hash::make('subpass'),

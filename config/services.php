@@ -46,6 +46,20 @@ return [
         'default_username' => env('XTREAM_DEFAULT_USERNAME'),
         'default_password' => env('XTREAM_DEFAULT_PASSWORD'),
         'hls_host' => env('XTREAM_HLS_HOST'),
+        // Direct 302 to the provider exposes its credentials to the player. Off unless explicitly enabled.
+        'allow_redirect' => (bool) env('XTREAM_ALLOW_REDIRECT', false),
+
+        // One-connection gate for upstream streams (account-level OS file lock). The lock directory must be
+        // on local disk, outside the web root, and must never be deleted or swapped while streams run.
+        'gate' => [
+            'dir' => env('XTREAM_GATE_DIR'),                                   // default: storage/stream-gate
+            'wait_seconds' => (float) env('XTREAM_GATE_WAIT_SECONDS', 10),     // same-player handover wait
+            'poll_ms' => (int) env('XTREAM_GATE_POLL_MS', 25),
+            'nodata_seconds' => (int) env('XTREAM_GATE_NODATA_SECONDS', 30),   // provider silent -> stop
+            'supersede_check_ms' => (int) env('XTREAM_GATE_SUPERSEDE_CHECK_MS', 250),
+            'metadata_ttl' => (int) env('XTREAM_GATE_METADATA_TTL', 21600),
+            'metadata_cooloff' => (int) env('XTREAM_GATE_METADATA_COOLOFF', 3600),
+        ],
     ],
 
 ];
