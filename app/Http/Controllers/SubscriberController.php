@@ -12,6 +12,7 @@ use App\Models\UserGroup;
 use App\Support\ConsoleActor;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
@@ -60,6 +61,7 @@ class SubscriberController extends Controller
                 $gen = 'Pass#'.rand(1000, 9999);
                 Subscriber::where('id', $sub->id)->update([
                     'raw_password' => $gen,
+                    'line_password' => Crypt::encryptString($gen),
                     'password' => Hash::make($gen),
                 ]);
                 $sub->raw_password = $gen;

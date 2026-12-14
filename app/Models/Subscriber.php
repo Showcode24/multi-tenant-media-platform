@@ -9,11 +9,22 @@ class Subscriber extends Model
 {
     use BelongsToReseller;
 
+    /** Keeps the encrypted line_password in step with raw_password whenever the latter is written (additive). */
+    protected static function booted(): void
+    {
+        static::saving(function (self $sub) {
+            if ($sub->isDirty('raw_password') && ! $sub->isDirty('line_password')) {
+                $sub->line_password = ($sub->raw_password ?? '') === '' ? null : $sub->raw_password;
+            }
+        });
+    }
+
     protected $guarded = [];
 
-    protected $hidden = ['password'];
+    protected $hidden = ['password', 'line_password'];
 
     protected $casts = [
+        'line_password' => 'encrypted',
         'expires_at' => 'datetime',
     ];
 
