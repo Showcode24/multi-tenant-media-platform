@@ -6,7 +6,7 @@
 | Date | 2026-12-14 |
 | Readers | The project owner and the engineers who build the new backend |
 | Based on | The current Laravel backend, the reports from Phase 2B to 2E, the server infrastructure audit, and the multi-provider implementation (`feature/provider-lines`, `MULTI_PROVIDER_IMPLEMENTATION_REPORT.md`) |
-| Decisions needed | §15. The main ones are D1 (technology), D2 (hosting) and D5 (catalogue matching). |
+| Decisions needed | §15. Open: D1 (technology), D2 (hosting), D4 (provider accounts), D5 (catalogue matching). Decided: D3 MySQL, D6 keep this repository. |
 
 The current system is not going live. This document describes what replaces it. It keeps everything that was proven to work: the connection gate, per-provider limits, failover only before the first byte, encrypted provider accounts and the shared catalogue. It fixes what cannot be fixed inside the current structure.
 
@@ -117,8 +117,8 @@ Redirects to the provider (`?redirect=1`) stay **off**: they hand the provider's
               │  Control API │  │  Redis   │◄──────────────────────────┘        │
               │  internal    │  │  slots,  │                                    │
               │  /resolve    │  │  intents,│                            ┌───────┴───────┐
-              └──────┬───────┘  │  bindings│                            │  PostgreSQL   │
-                     │          └──────────┘                            │  (or MySQL)   │
+              └──────┬───────┘  │  bindings│                            │    MySQL      │
+                     │          └──────────┘                            │               │
                      └──────────────────────────────────────────────────┤               │
                                                                         └───────┬───────┘
               ┌──────────────────────────────────────────┐                      │
@@ -153,7 +153,7 @@ Redirects to the provider (`?redirect=1`) stay **off**: they hand the provider's
 
 ## 5. Data model
 
-PostgreSQL is recommended (D3); MySQL also works. Main entities, with changes from today:
+MySQL (decided, D3; the same engine as today). Main entities, with changes from today:
 
 | Entity | Key fields | Change from the current backend |
 |---|---|---|
@@ -164,7 +164,7 @@ PostgreSQL is recommended (D3); MySQL also works. Main entities, with changes fr
 | `content_items` | local channels and VOD; `source_url` (encrypted when it carries credentials) | Published IDs stay at 1,900,000,000 + id. |
 | `provider_lines` | as on `feature/provider-lines`: encrypted credentials, account fingerprint, max connections, priority, weight, enabled, health fields, provider-reported limit and expiry | Same design. Credentials use envelope encryption with a rotatable key (§10). |
 | `catalog_items`, `catalog_item_sources` | as on `feature/provider-lines` | Adds `manual_override` (an admin can pin or split a mapping, D5) and optional external IDs (TMDB) for matching. |
-| `stream_sessions` | as on `feature/provider-lines` | Written asynchronously by the Edge (batched), partitioned by month. |
+| `stream_sessions` | as on `feature/provider-lines` | Written asynchronously by the Edge (batched). Kept small by the daily prune; MySQL range partitioning by month can be added if the table grows. |
 | `credit_transactions`, `billing_invoices`, `support_requests`, `console_integrations` (secrets encrypted), `console_settings` | as today | Integration secrets encrypted at rest. |
 | `audit_log` | actor, action, entity, before/after (credentials replaced by `[changed]`), ip, time | Replaces `activity_logs` for security events. Append-only. |
 
@@ -323,7 +323,7 @@ The behaviour of `feature/provider-lines` is the starting point. It is implement
 | Transport | HTTPS for players and the admin. Provider traffic stays HTTP if the provider offers nothing else (P9): documented, and HTTPS used when the provider supports it (a line setting). |
 | URLs with credentials | Unavoidable for Xtream clients. Scrubbed in every log layer (§9). No redirects to providers. The HLS origin is hidden behind signed tokens (§6.4). |
 | Isolation | Resellers see only their own data. Infrastructure endpoints are master-only. Automated tests call every endpoint as a reseller and as an anonymous user. |
-| Secrets in the repository | The current repository and scripts contain hosting and VPS credentials and seed passwords (audit). The new repository starts clean, with secret scanning in CI. **Before any launch:** rotate every credential that appeared in the old repository or scripts, delete the Account 1 `.env` backup, and rotate the provider credentials (open item from Phase 2D). |
+| Secrets in the repository | This repository is kept (D6). Tracked scripts contained hosting and VPS credentials and seed passwords (audit). They are moved into an untracked, unused env file (`.env.legacy-credentials`, git-ignored), and secret scanning runs in CI. **Moving them does not remove them from git history or from GitHub**, so **before any launch** rotate every credential that appeared in the repository or scripts, delete the Account 1 `.env` backup, and rotate the provider credentials (open item from Phase 2D). |
 | Dependencies | Pinned. Vulnerability scan in CI. |
 
 ## 11. Deployment and capacity
@@ -347,7 +347,7 @@ The behaviour of `feature/provider-lines` is the starting point. It is implement
 
 **2. Contract tests:** recorded Xtream responses (made-up values) for every `player_api` action, M3U and XMLTV. Responses are compared with the current backend's output for the same data. This is the compatibility guarantee for §3.1.
 
-**3. End-to-end with fake providers.** `tools/streaming-test-harness/fake_provider.py` is moved into the new repository. Required scenarios:
+**3. End-to-end with fake providers.** `tools/streaming-test-harness/fake_provider.py` (already in this repository) runs in CI. Required scenarios:
 
 | ID | Scenario |
 |---|---|
@@ -399,7 +399,7 @@ New scenarios:
 
 | Phase | Content | Exit criteria |
 |---|---|---|
-| 0 | Decisions D1–D6. New repository with CI, secret scanning, the fake-provider harness and contract-test fixtures. Rotate the credentials exposed in the old repository. | Decisions recorded; harness runs in CI |
+| 0 | Remaining decisions (D1, D2, D4, D5). CI in this repository with secret scanning, the fake-provider harness and contract-test fixtures. Rotate the credentials that appeared in the repository history. | Decisions recorded; harness runs in CI |
 | 1 | Data model and migrations; Control API for auth, subscribers, resellers, credits, packages, groups and categories; the admin UI connected to it | Admin and reseller features at parity (§3.3), with isolation tests passing |
 | 2 | Edge, single line: leases, handover, ranges, metadata, live, timeshift, scrubbing | Phase 2D scenarios plus E-R2, E-R3 and E-R6 pass |
 | 3 | Provider lines, selection, failover, binding, health, catalogue sync, signed HLS | Multi-provider scenarios E-S0 to E-S12 plus E-R1, E-R4 and E-R5 pass |
@@ -411,12 +411,12 @@ New scenarios:
 
 | # | Decision | Options | Recommendation |
 |---|---|---|---|
-| D1 | Technology | (a) Laravel for the Control API and Workers + **Go** for the Edge; (b) everything in Go; (c) everything in Node.js | **(a).** Laravel keeps the current team knowledge and much of the admin logic. Go handles thousands of long streams per instance with little memory, and has mature Redis and HTTP clients. Under (b) or (c) the admin logic is rewritten too. |
+| D1 | Technology | (a) Laravel for the Control API and Workers + **Go** for the Edge; (b) everything in Go; (c) everything in Node.js | **(a).** Laravel keeps the current team knowledge and much of the admin logic, in this repository. Go handles thousands of long streams per instance with little memory, and has mature Redis and HTTP clients. Under (b) or (c) the admin logic is rewritten too. |
 | D2 | Hosting | Shared hosting (Hostinger) / VPS / cloud VM with a managed database and Redis | A **VPS or cloud VM** for the Edge (required, §11). Choose by egress price. |
-| D3 | Database | PostgreSQL / MySQL | PostgreSQL (partitioning for sessions, better JSON). MySQL is acceptable if operations prefer it. |
+| D3 | Database | — | **Decided: MySQL** (2026-12-14). All migrations are tested on MySQL; the current suite already runs on MySQL 9.7.4. |
 | D4 | Which provider accounts, and their limits | — | Operations decision; not decided in code. Account 2 is not assumed to be the default. |
 | D5 | Catalogue matching | Name and year only / external IDs when available / manual mapping tools | External IDs first, then name and year, plus manual override |
-| D6 | Repository | New repository / new branch in the current one | A new repository, starting without the old history that contains secrets |
+| D6 | Repository | — | **Decided: keep this repository** (2026-12-14). Credentials in tracked files move to an untracked, unused env file. Git history still contains them, so they must be rotated; rewriting history is not planned. |
 
 ## 16. References (current repository)
 
