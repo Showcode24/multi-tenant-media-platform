@@ -15,6 +15,11 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
+use App\Services\Streaming\GateTrace;
+use App\Services\Streaming\RangeResolver;
+use App\Services\Streaming\StreamAdmission;
+use App\Services\Streaming\StreamMetadataCache;
+use App\Services\Streaming\StreamTransfer;
 
 class XtreamCodeController extends Controller
 {
@@ -1093,9 +1098,16 @@ class XtreamCodeController extends Controller
      * the upstream connection is closed as soon as the viewer disconnects, and live streams are only
      * cut when the subscriber exceeds their own max_connections.
      *
+     * One-connection gate (Phase 2D): every upstream stream connection is opened only while this request
+     * holds the provider account's OS file lock (UpstreamConnectionGate). A newer request of the SAME
+     * player (subscriber + client fingerprint) supersedes the holder and, for movies/series with trusted
+     * metadata, gets its response headers early so the player closes its previous request; the new
+     * upstream connection opens only after the previous one is closed and the lock released. Any other
+     * viewer gets 503 + Retry-After while the slot is in use.
+     *
      * ($attempt is kept for signature compatibility; retries are handled internally.)
      */
-    protected function proxyStream(string $targetUrl, string $defaultContentType = 'video/mp2t', ?Request $request = null, ?string $streamId = null, ?string $contextType = null, $subscriber = null, int $attempt = 1)
+    protected function proxyStream(string $targetUrl, string $defaultContentType = 'video/mp2t', ?Request $request = null, ?string $streamId = null, ?string $contextType = null, $subscriber = null, int $attempt = 1, ?string $routeKind = null)
     {
         $rangeHeader = null;
         if ($request) {
@@ -1119,81 +1131,386 @@ class XtreamCodeController extends Controller
 
         $isHeadRequest = ($request && $request->isMethod('HEAD')) || (! empty($_SERVER['REQUEST_METHOD']) && strtoupper($_SERVER['REQUEST_METHOD']) === 'HEAD');
 
-        // A HEAD probe is not a playback connection: it must not count against (or cut) running streams.
-        $slot = $isHeadRequest ? null : $this->registerStreamSlot($subscriber, $contextType);
-        $started = microtime(true);
-        $attempts = 0;
-        $fallbackUsed = null;
+        $routeKind = $routeKind ?? ($contextType ?? 'other');
+        $token = bin2hex(random_bytes(12));
+        $owner = $this->streamOwnerKey($subscriber);
+        $player = $owner.'|'.$this->clientFingerprint($request);
+        $trace = [
+            'token' => substr($token, 0, 12),
+            'kind' => $routeKind,
+            'stream' => $streamId,
+            'head' => $isHeadRequest,
+            'range' => $rangeHeader ? substr((string) $rangeHeader, 0, 60) : null,
+        ];
+        GateTrace::ev('request_accepted', $trace + ['owner' => $owner, 'player' => substr(hash('sha256', $player), 0, 12)]);
+
+        // Trusted metadata (movies/series only) and the resolved single range.
+        $earlyCapable = in_array($routeKind, ['movie', 'series'], true);
+        $metaCache = null;
+        $metaKey = null;
+        $meta = null;
+        $plan = null;
+        if ($earlyCapable) {
+            try {
+                $metaCache = StreamMetadataCache::make();
+                $metaKey = $metaCache->key($routeKind, $targetUrl);
+                $meta = $metaCache->get($metaKey);
+            } catch (\Throwable $e) {
+                $meta = null;
+            }
+            $ifRange = $request ? (string) $request->header('If-Range', '') : '';
+            if ($meta && $ifRange === '') {
+                $plan = RangeResolver::resolve(RangeResolver::parse($rangeHeader), $meta['size']);
+            }
+        }
+
+        // Answerable locally from trusted metadata (HEAD, unsatisfiable range): no gate, no provider connection.
+        if ($plan && ($plan['status'] === 416 || $isHeadRequest)) {
+            $this->emitPlannedHeaders($plan, $meta['type']);
+            GateTrace::ev('headers_sent', $trace + ['status' => $plan['status'], 'source' => 'local_metadata']);
+            GateTrace::ev('request_completed', $trace + ['result' => 'local_answer', 'status' => $plan['status']]);
+            exit;
+        }
 
         try {
-            $result = $this->relayUpstream($targetUrl, $defaultContentType, $rangeHeader, $isHeadRequest, $contextType, $slot);
-            $attempts = 1;
+            $admission = StreamAdmission::make();
+        } catch (\Throwable $e) {
+            // Fail closed: without a working lock no upstream connection may be opened.
+            GateTrace::ev('request_failed', $trace + ['result' => 'gate_unavailable']);
+            $this->sendGateRefusal(503, 'Stream gate unavailable.', $isHeadRequest);
+            exit;
+        }
 
-            // Connection-limit style refusals can clear once a previous stream on the line has closed.
-            while (! $result['headers_sent'] && $result['stopped'] === null && ! $isHeadRequest
-                && in_array($result['http_code'], self::STREAM_RETRYABLE_STATUSES, true)
-                && $attempts < self::STREAM_MAX_ATTEMPTS && ! connection_aborted()) {
-                usleep(500000 * $attempts);
-                $attempts++;
-                $result = $this->relayUpstream($targetUrl, $defaultContentType, $rangeHeader, $isHeadRequest, $contextType, $slot);
+        $transfer = new StreamTransfer($token);
+        $transfer->registry = $admission->registry();
+        $transfer->metaCache = $metaCache;
+        $transfer->metaKey = $metaKey;
+        $transfer->learnMetadata = $earlyCapable && $metaCache !== null;
+        $transfer->fault = GateTrace::fault($request);
+        $transfer->traceFields = $trace;
+
+        // Fatal errors skip finally: release from a shutdown function too (idempotent, and never while the
+        // cURL handle still exists).
+        register_shutdown_function(function () use ($admission, $transfer, $player) {
+            $this->finishGate($admission, $transfer, $player, 'shutdown');
+        });
+
+        $slot = null;
+        $outcome = 'unknown';
+        try {
+            $outcome = $this->runGatedStream($admission, $transfer, [
+                'targetUrl' => $targetUrl,
+                'defaultContentType' => $defaultContentType,
+                'request' => $request,
+                'streamId' => $streamId,
+                'contextType' => $contextType,
+                'subscriber' => $subscriber,
+                'rangeHeader' => $rangeHeader,
+                'isHead' => $isHeadRequest,
+                'owner' => $owner,
+                'player' => $player,
+                'plan' => $plan,
+                'meta' => $meta,
+                'routeKind' => $routeKind,
+            ], $slot);
+        } catch (\Throwable $e) {
+            $outcome = 'exception:'.class_basename($e);
+            if (! headers_sent()) {
+                throw $e; // normal Laravel error response
             }
-
-            // Movies: the provider may store this title under a different container. Try the extension
-            // the player asked for and the mp4<->mkv twin, once each, and remember what actually works.
-            if (! $result['headers_sent'] && $result['stopped'] === null && $contextType === 'movie' && $streamId
-                && in_array($result['http_code'], [404, 410], true)
-                && ($base = $this->providerMovieUrlBase($targetUrl, $streamId)) !== null) {
-                $this->forgetVodExtension($streamId);
-                $currentExt = $this->normalizeExtension(pathinfo(parse_url($targetUrl, PHP_URL_PATH) ?? '', PATHINFO_EXTENSION));
-
-                foreach ($this->vodFallbackExtensions($currentExt, $request) as $altExt) {
-                    if (connection_aborted()) {
-                        break;
-                    }
-                    $altType = ($altExt === 'mkv') ? 'video/x-matroska' : 'video/mp4';
-                    $altResult = $this->relayUpstream($base.'.'.$altExt, $altType, $rangeHeader, $isHeadRequest, $contextType, $slot);
-                    $attempts++;
-                    if ($altResult['headers_sent']) {
-                        $this->rememberVodExtension($streamId, $altExt);
-                        $fallbackUsed = $altExt;
-                    }
-                    if ($altResult['headers_sent'] || $altResult['stopped'] !== null) {
-                        $result = $altResult;
-                        break;
-                    }
-                }
+            // Headers (with a Content-Length) already went out: an error page must never be appended to the
+            // media body. Report it and end the response; the player sees a short read.
+            try {
+                report($e);
+            } catch (\Throwable $ignored) {
             }
-
-            $clientStatus = null;
-            if (! $result['headers_sent'] && $result['stopped'] !== 'client_aborted') {
-                $clientStatus = $this->sendStreamError($result, $isHeadRequest);
-            }
-
-            $this->logStreamOutcome($result, [
-                'context' => $contextType,
-                'stream_id' => $streamId,
-                'ext' => $this->normalizeExtension(pathinfo(parse_url($targetUrl, PHP_URL_PATH) ?? '', PATHINFO_EXTENSION)),
-                'fallback_ext' => $fallbackUsed,
-                'attempts' => $attempts,
-                'client_status' => $clientStatus,
-                'head' => $isHeadRequest,
-                'range' => $rangeHeader ? true : false,
-                'subscriber_id' => $subscriber->id ?? null,
-                'seconds' => round(microtime(true) - $started, 2),
-            ]);
         } finally {
+            // The account slot first (the handle is already destroyed), then the advisory per-subscriber slot.
+            $this->finishGate($admission, $transfer, $player, 'finally');
             $this->releaseStreamSlot($slot);
+            GateTrace::ev('request_completed', $trace + ['result' => $outcome]);
         }
 
         exit;
     }
 
     /**
+     * Admission, optional early headers, waiting for the slot, then the relay. Returns a short outcome label.
+     */
+    private function runGatedStream(StreamAdmission $admission, StreamTransfer $transfer, array $c, ?array &$slot): string
+    {
+        $trace = $transfer->traceFields;
+        $isHead = $c['isHead'];
+        $plan = $c['plan'];
+        $cfg = (array) config('services.xtream.gate', []);
+
+        GateTrace::ev('lock_attempt', $trace);
+        // HEAD without metadata may not supersede a running stream (it is not playback).
+        $state = $admission->enter($transfer->token, $c['owner'], $c['player'], ['kind' => $c['routeKind']], ! $isHead);
+
+        if ($state === StreamAdmission::REFUSED) {
+            GateTrace::ev('admission_refused', $trace);
+            $this->sendGateRefusal(503, 'Stream provider connection is in use (connection limit reached).', $isHead);
+
+            return 'refused_503';
+        }
+
+        $earlySent = false;
+        if ($state === StreamAdmission::WAIT) {
+            GateTrace::ev('handover_wait', $trace + ['early' => (bool) $plan]);
+            if ($plan) {
+                // Headers before the provider is contacted: the player closes its previous request on these.
+                $this->emitPlannedHeaders($plan, $c['meta']['type']);
+                $earlySent = true;
+                $transfer->early = $plan + ['type' => $c['meta']['type']];
+                GateTrace::ev('headers_sent', $trace + ['status' => $plan['status'], 'source' => 'early_metadata', 'length' => $plan['length']]);
+            }
+            if ($transfer->fault === 'exception_after_early_headers') {
+                throw new \RuntimeException('injected test fault');
+            }
+
+            $deadline = microtime(true) + (float) ($cfg['wait_seconds'] ?? 10);
+            $pollUs = max(5, (int) ($cfg['poll_ms'] ?? 25)) * 1000;
+            while (true) {
+                usleep($pollUs);
+                $s = $admission->poll($transfer->token, $c['owner'], $c['player'], ['kind' => $c['routeKind']]);
+                if ($s === StreamAdmission::ACQUIRED) {
+                    break;
+                }
+                if ($s === StreamAdmission::SUPERSEDED || $s === StreamAdmission::REFUSED || microtime(true) > $deadline) {
+                    $why = $s === StreamAdmission::WAITING ? 'gate_timeout' : $s;
+                    GateTrace::ev('handover_abandoned', $trace + ['why' => $why, 'early' => $earlySent]);
+                    if (! $earlySent) {
+                        $why === StreamAdmission::SUPERSEDED
+                            ? $this->sendGateRefusal(409, 'Stream replaced by a newer request from this player.', $isHead)
+                            : $this->sendGateRefusal(503, 'Stream provider connection is in use (connection limit reached).', $isHead);
+                    }
+                    // With early headers sent no status can follow: ending the response closes the connection.
+                    return 'handover_'.$why;
+                }
+            }
+        }
+
+        GateTrace::ev('lock_acquired', $trace + ['path' => $state === StreamAdmission::WAIT ? 'handover' : 'free']);
+
+        // A HEAD probe is not a playback connection: it must not count against (or cut) running streams.
+        $slot = $isHead ? null : $this->registerStreamSlot($c['subscriber'], $c['contextType']);
+
+        return $earlySent ? $this->relayAfterEarlyHeaders($transfer, $c) : $this->relayNormal($transfer, $c, $slot);
+    }
+
+    /**
+     * Relay for a request whose headers were already sent from trusted metadata.
+     */
+    private function relayAfterEarlyHeaders(StreamTransfer $transfer, array $c): string
+    {
+        $attempts = 0;
+        do {
+            if ($attempts > 0) {
+                usleep(500000 * $attempts);
+            }
+            $attempts++;
+            $result = $this->relayUpstream($c['targetUrl'], $c['defaultContentType'], $c['rangeHeader'], false, $c['contextType'], null, $transfer);
+        } while ($result['stopped'] === 'early_upstream_retryable' && $result['bytes'] === 0
+            && $attempts < self::STREAM_MAX_ATTEMPTS && ! connection_aborted());
+
+        if ($result['stopped'] === 'upstream_mismatch' && $transfer->metaCache && $transfer->metaKey) {
+            // The provider no longer matches what was promised: forget it and stop early headers for a while.
+            $transfer->metaCache->invalidate($transfer->metaKey);
+            GateTrace::ev('metadata_invalidated', $transfer->traceFields);
+        }
+
+        $this->logStreamOutcome($result, [
+            'context' => $c['contextType'],
+            'stream_id' => $c['streamId'],
+            'ext' => $this->normalizeExtension(pathinfo(parse_url($c['targetUrl'], PHP_URL_PATH) ?? '', PATHINFO_EXTENSION)),
+            'fallback_ext' => null,
+            'attempts' => $attempts,
+            'client_status' => $result['stopped'] === 'upstream_mismatch' ? 0 : null,
+            'head' => false,
+            'range' => true,
+            'early_headers' => true,
+            'subscriber_id' => $c['subscriber']->id ?? null,
+        ]);
+
+        return 'early_'.($result['stopped'] ?? ($result['curl_errno'] ? 'curl_error' : 'complete'));
+    }
+
+    /**
+     * Unchanged pre-gate flow (retries and extension fallback), now strictly sequential inside one gate hold.
+     */
+    private function relayNormal(StreamTransfer $transfer, array $c, ?array $slot): string
+    {
+        $targetUrl = $c['targetUrl'];
+        $request = $c['request'];
+        $isHeadRequest = $c['isHead'];
+        $contextType = $c['contextType'];
+        $rangeHeader = $c['rangeHeader'];
+        $started = microtime(true);
+        $fallbackUsed = null;
+
+        $result = $this->relayUpstream($targetUrl, $c['defaultContentType'], $rangeHeader, $isHeadRequest, $contextType, $slot, $transfer);
+        $attempts = 1;
+
+        // Connection-limit style refusals can clear once a previous stream on the line has closed.
+        while (! $result['headers_sent'] && $result['stopped'] === null && ! $isHeadRequest
+            && in_array($result['http_code'], self::STREAM_RETRYABLE_STATUSES, true)
+            && $attempts < self::STREAM_MAX_ATTEMPTS && ! connection_aborted()) {
+            usleep(500000 * $attempts);
+            $attempts++;
+            $result = $this->relayUpstream($targetUrl, $c['defaultContentType'], $rangeHeader, $isHeadRequest, $contextType, $slot, $transfer);
+        }
+
+        // Movies: the provider may store this title under a different container. Try the extension
+        // the player asked for and the mp4<->mkv twin, once each, and remember what actually works.
+        if (! $result['headers_sent'] && $result['stopped'] === null && $contextType === 'movie' && $c['streamId']
+            && in_array($result['http_code'], [404, 410], true)
+            && ($base = $this->providerMovieUrlBase($targetUrl, $c['streamId'])) !== null) {
+            $this->forgetVodExtension($c['streamId']);
+            $currentExt = $this->normalizeExtension(pathinfo(parse_url($targetUrl, PHP_URL_PATH) ?? '', PATHINFO_EXTENSION));
+
+            foreach ($this->vodFallbackExtensions($currentExt, $request) as $altExt) {
+                if (connection_aborted()) {
+                    break;
+                }
+                $altType = ($altExt === 'mkv') ? 'video/x-matroska' : 'video/mp4';
+                if ($transfer->metaCache) {
+                    $transfer->metaKey = $transfer->metaCache->key($c['routeKind'], $base.'.'.$altExt);
+                }
+                $altResult = $this->relayUpstream($base.'.'.$altExt, $altType, $rangeHeader, $isHeadRequest, $contextType, $slot, $transfer);
+                $attempts++;
+                if ($altResult['headers_sent']) {
+                    $this->rememberVodExtension($c['streamId'], $altExt);
+                    $fallbackUsed = $altExt;
+                }
+                if ($altResult['headers_sent'] || $altResult['stopped'] !== null) {
+                    $result = $altResult;
+                    break;
+                }
+            }
+        }
+
+        $clientStatus = null;
+        if (! $result['headers_sent'] && $result['stopped'] !== 'client_aborted') {
+            $clientStatus = $this->sendStreamError($result, $isHeadRequest);
+            GateTrace::ev('headers_sent', $transfer->traceFields + ['status' => $clientStatus, 'source' => 'error']);
+        }
+
+        $this->logStreamOutcome($result, [
+            'context' => $contextType,
+            'stream_id' => $c['streamId'],
+            'ext' => $this->normalizeExtension(pathinfo(parse_url($targetUrl, PHP_URL_PATH) ?? '', PATHINFO_EXTENSION)),
+            'fallback_ext' => $fallbackUsed,
+            'attempts' => $attempts,
+            'client_status' => $clientStatus,
+            'head' => $isHeadRequest,
+            'range' => $rangeHeader ? true : false,
+            'subscriber_id' => $c['subscriber']->id ?? null,
+            'seconds' => round(microtime(true) - $started, 2),
+        ]);
+
+        return $clientStatus !== null ? 'error_'.$clientStatus : ($result['stopped'] ?? ($result['curl_errno'] ? 'curl_error' : 'complete'));
+    }
+
+    /**
+     * Release the account slot: never while the upstream cURL handle still exists (it may still hold the
+     * provider socket). Idempotent; called from finally and from a shutdown function.
+     */
+    private function finishGate(StreamAdmission $admission, StreamTransfer $transfer, string $player, string $where): void
+    {
+        if ($transfer->finished) {
+            return;
+        }
+        if ($transfer->handleAlive()) {
+            // Fail safe: keep the lock. It is freed when the process frees the handle / ends the request.
+            GateTrace::ev('release_deferred_handle_alive', $transfer->traceFields + ['where' => $where]);
+
+            return;
+        }
+
+        try {
+            $released = $admission->leave($transfer->token, $player);
+        } catch (\Throwable $e) {
+            // Records could not be updated (meta lock unavailable): still free the slot itself.
+            $released = $admission->releaseGateOnly();
+            GateTrace::ev('release_records_failed', $transfer->traceFields);
+        }
+        $transfer->finished = true;
+        if ($released) {
+            GateTrace::ev('lock_released', $transfer->traceFields + ['where' => $where]);
+        }
+    }
+
+    private function streamOwnerKey($subscriber): string
+    {
+        if (! $subscriber || empty($subscriber->id)) {
+            return 'anon';
+        }
+
+        // Reseller logins use an unsaved stand-in subscriber whose id is the reseller id: keep them apart.
+        return ($subscriber->exists ? 's_' : 'r_').$subscriber->id;
+    }
+
+    /**
+     * Client fingerprint = hash(client IP + User-Agent). NOT a device identifier: two identical players
+     * behind one NAT look the same, and a player that changes its User-Agent or IP looks new.
+     */
+    private function clientFingerprint(?Request $request): string
+    {
+        $ip = $request ? (string) $request->ip() : (string) ($_SERVER['REMOTE_ADDR'] ?? '');
+        $ua = $request ? (string) $request->userAgent() : (string) ($_SERVER['HTTP_USER_AGENT'] ?? '');
+
+        return substr(hash('sha256', $ip."\n".$ua), 0, 32);
+    }
+
+    /**
+     * Headers built from trusted metadata (early 200/206, or a local HEAD / 416 answer), flushed at once.
+     */
+    private function emitPlannedHeaders(array $plan, string $contentType): void
+    {
+        http_response_code($plan['status']);
+        if ($plan['status'] === 416) {
+            header('Content-Range: bytes */'.$plan['size'], true);
+            header('Content-Length: 0', true);
+            header('Content-Type: text/plain; charset=utf-8', true);
+        } else {
+            header('Content-Type: '.$contentType, true);
+            header('Content-Length: '.$plan['length'], true);
+            if ($plan['status'] === 206) {
+                header("Content-Range: bytes {$plan['first']}-{$plan['last']}/{$plan['size']}", true);
+            }
+        }
+        header('Accept-Ranges: bytes', true);
+        $this->sendCommonStreamHeaders();
+        flush();
+    }
+
+    private function sendGateRefusal(int $status, string $message, bool $isHeadRequest): void
+    {
+        if (! headers_sent()) {
+            http_response_code($status);
+            header('Content-Type: text/plain; charset=utf-8', true);
+            header('Cache-Control: no-store', true);
+            header('Access-Control-Allow-Origin: *', true);
+            if ($status === 503) {
+                header('Retry-After: 5', true);
+            }
+        }
+        if (! $isHeadRequest) {
+            echo $message."\n";
+        }
+        flush();
+    }
+
+    /**
      * One upstream transfer. Never exits; returns what happened.
+     *
+     * With $transfer->early set, the response headers were already sent: the provider is asked for exactly
+     * the promised absolute range, its answer must match it, and exactly Content-Length bytes are relayed.
      *
      * @return array{headers_sent: bool, http_code: int, curl_errno: int, stopped: ?string, bytes: int}
      */
-    private function relayUpstream(string $targetUrl, string $defaultContentType, ?string $rangeHeader, bool $isHeadRequest, ?string $contextType, ?array $slot): array
+    private function relayUpstream(string $targetUrl, string $defaultContentType, ?string $rangeHeader, bool $isHeadRequest, ?string $contextType, ?array $slot, ?StreamTransfer $transfer = null): array
     {
         $headers = [
             'User-Agent: VLC/3.0.18 LibVLC/3.0.18',
@@ -1201,10 +1518,14 @@ class XtreamCodeController extends Controller
             'Connection: close',
         ];
 
+        $early = $transfer?->early;
+
         // Only send Range to upstream if the client specifically asked for a Range.
         // A plain HEAD on a movie is probed with a 2-byte GET (many Xtream providers mishandle HEAD);
         // emitStreamHeaders() converts the answer back into full-file headers.
-        if ($rangeHeader) {
+        if ($early) {
+            $headers[] = 'Range: '.RangeResolver::upstreamRange($early);
+        } elseif ($rangeHeader) {
             $headers[] = 'Range: '.$rangeHeader;
         } elseif ($isHeadRequest && $contextType === 'movie') {
             $headers[] = 'Range: bytes=0-1';
@@ -1221,109 +1542,242 @@ class XtreamCodeController extends Controller
         curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
         curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
         curl_setopt($ch, CURLOPT_AUTOREFERER, true);
+        // Every hop (redirects included) closes before the next connection opens; never reuse a connection.
+        curl_setopt($ch, CURLOPT_FORBID_REUSE, true);
+        curl_setopt($ch, CURLOPT_FRESH_CONNECT, true);
+        if ($transfer) {
+            $transfer->attachHandle($ch);
+            if ($transfer->fault === 'leak_handle_reference') {
+                // TEST ONLY (XTREAM_GATE_FAULTS=1 + X-Gate-Fault): an extra reference outlives relayUpstream, so the
+                // handle is still alive when the gate is released -> exercises the deferred-release path.
+                self::$testLeakedHandles[] = $ch;
+            }
+        }
+
+        $cfg = (array) config('services.xtream.gate', []);
+        $nodataSeconds = (int) ($cfg['nodata_seconds'] ?? 30);
+        $supersedeEvery = max(0.05, ((int) ($cfg['supersede_check_ms'] ?? 250)) / 1000);
+        $trace = $transfer ? $transfer->traceFields : [];
 
         $headersSent = false;
         $finalHttpCode = 0;
         $collectedHeaders = [];
+        $upInfo = [];
         $isRedirecting = false;
         $stopped = null;
         $bytes = 0;
+        $verified = false;
         $lastCheck = microtime(true);
         $lastHeartbeat = time();
+        $lastDataAt = microtime(true);
+        $lastSupersedeCheck = 0.0;
 
-        curl_setopt($ch, CURLOPT_HEADERFUNCTION, function ($ch, $headerLine) use (&$finalHttpCode, &$collectedHeaders, &$isRedirecting) {
-            $len = strlen($headerLine);
-            $trimmed = trim($headerLine);
-            if (empty($trimmed)) {
-                return $len;
-            }
-
-            if (preg_match('#^HTTP/\S+\s+(\d{3})#i', $trimmed, $m)) {
-                $code = (int) $m[1];
-                if (in_array($code, [301, 302, 303, 307, 308])) {
-                    $isRedirecting = true;
-                    $collectedHeaders = [];
-                } else {
-                    $isRedirecting = false;
-                    $finalHttpCode = $code;
-                    $collectedHeaders = [];
+        curl_setopt($ch, CURLOPT_HEADERFUNCTION, function ($ch, $headerLine) use (&$finalHttpCode, &$collectedHeaders, &$upInfo, &$isRedirecting, &$stopped, $transfer) {
+            try {
+                $len = strlen($headerLine);
+                $trimmed = trim($headerLine);
+                if (empty($trimmed)) {
+                    return $len;
                 }
 
-                return $len;
-            }
+                if (preg_match('#^HTTP/\S+\s+(\d{3})#i', $trimmed, $m)) {
+                    $code = (int) $m[1];
+                    if (in_array($code, [301, 302, 303, 307, 308])) {
+                        $isRedirecting = true;
+                        $collectedHeaders = [];
+                    } else {
+                        $isRedirecting = false;
+                        $finalHttpCode = $code;
+                        $collectedHeaders = [];
+                    }
+                    $upInfo = [];
 
-            if (! $isRedirecting) {
-                $colonPos = strpos($trimmed, ':');
-                if ($colonPos !== false) {
-                    $name = strtolower(trim(substr($trimmed, 0, $colonPos)));
-                    $value = trim(substr($trimmed, $colonPos + 1));
+                    return $len;
+                }
 
-                    if ($name === 'accept-ranges') {
-                        $collectedHeaders['accept-ranges'] = 'Accept-Ranges: bytes';
-                    } elseif (in_array($name, ['content-type', 'content-length', 'content-range', 'content-disposition'])) {
-                        $collectedHeaders[$name] = "{$name}: {$value}";
+                if (! $isRedirecting) {
+                    $colonPos = strpos($trimmed, ':');
+                    if ($colonPos !== false) {
+                        $name = strtolower(trim(substr($trimmed, 0, $colonPos)));
+                        $value = trim(substr($trimmed, $colonPos + 1));
+
+                        if ($name === 'accept-ranges') {
+                            $collectedHeaders['accept-ranges'] = 'Accept-Ranges: bytes';
+                        } elseif (in_array($name, ['content-type', 'content-length', 'content-range', 'content-disposition'])) {
+                            $collectedHeaders[$name] = "{$name}: {$value}";
+                        }
+                        if (in_array($name, ['content-type', 'content-length', 'content-range', 'content-encoding'], true)) {
+                            $upInfo[$name] = $value;
+                        }
                     }
                 }
-            }
 
-            return $len;
-        });
-
-        curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $chunk) use (&$headersSent, &$finalHttpCode, &$collectedHeaders, &$stopped, &$bytes, &$lastCheck, &$lastHeartbeat, $defaultContentType, $isHeadRequest, $rangeHeader, $contextType, $slot) {
-            // Viewer disconnected: stop cURL so the upstream connection is closed right away.
-            if (connection_aborted() || connection_status() !== CONNECTION_NORMAL) {
-                $stopped = 'client_aborted';
+                return $len;
+            } catch (\Throwable $e) {
+                $stopped ??= 'callback_exception';
+                if ($transfer) {
+                    $transfer->callbackError = get_class($e);
+                }
 
                 return 0;
             }
+        });
 
-            if ($slot) {
-                $now = microtime(true);
-                if ($contextType === 'live' && ($now - $lastCheck) >= 0.8) {
-                    $lastCheck = $now;
-                    // Cut only when this stream was evicted because the subscriber exceeded max_connections.
-                    if (! $this->isStreamSlotActive($slot)) {
-                        $stopped = 'yielded';
+        curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $chunk) use (&$headersSent, &$finalHttpCode, &$collectedHeaders, &$upInfo, &$stopped, &$bytes, &$verified, &$lastCheck, &$lastHeartbeat, &$lastDataAt, &$lastSupersedeCheck, $supersedeEvery, $defaultContentType, $isHeadRequest, $rangeHeader, $contextType, $slot, $transfer, $early, $trace) {
+            try {
+                // Viewer disconnected: stop cURL so the upstream connection is closed right away.
+                if (connection_aborted() || connection_status() !== CONNECTION_NORMAL) {
+                    $stopped = 'client_aborted';
+
+                    return 0;
+                }
+
+                // A newer request of the same player is waiting for this slot.
+                if ($transfer && (microtime(true) - $lastSupersedeCheck) >= $supersedeEvery) {
+                    $lastSupersedeCheck = microtime(true);
+                    if ($transfer->isSuperseded()) {
+                        $stopped = 'superseded';
 
                         return 0;
                     }
                 }
-                if ((time() - $lastHeartbeat) >= self::STREAM_SLOT_HEARTBEAT_SECONDS) {
-                    $lastHeartbeat = time();
-                    $this->touchStreamSlot($slot);
+
+                if ($slot) {
+                    $now = microtime(true);
+                    if ($contextType === 'live' && ($now - $lastCheck) >= 0.8) {
+                        $lastCheck = $now;
+                        // Cut only when this stream was evicted because the subscriber exceeded max_connections.
+                        if (! $this->isStreamSlotActive($slot)) {
+                            $stopped = 'yielded';
+
+                            return 0;
+                        }
+                    }
+                    if ((time() - $lastHeartbeat) >= self::STREAM_SLOT_HEARTBEAT_SECONDS) {
+                        $lastHeartbeat = time();
+                        $this->touchStreamSlot($slot);
+                    }
                 }
-            }
 
-            // Upstream error body: discard it (never forward provider HTML/JSON into a video player).
-            if ($finalHttpCode >= 400) {
-                return strlen($chunk);
-            }
+                if ($early) {
+                    // Headers were already sent from metadata: the provider must deliver exactly that range.
+                    if (! $verified) {
+                        if (! RangeResolver::upstreamMatches($early, $finalHttpCode, $upInfo['content-range'] ?? null, $upInfo['content-length'] ?? null)) {
+                            $stopped = ($bytes === 0 && in_array($finalHttpCode, self::STREAM_RETRYABLE_STATUSES, true))
+                                ? 'early_upstream_retryable' : 'upstream_mismatch';
+                            GateTrace::ev('upstream_answer_rejected', $trace + ['status' => $finalHttpCode]);
 
-            if (! $headersSent) {
-                $this->emitStreamHeaders($finalHttpCode, $collectedHeaders, $rangeHeader, $isHeadRequest, $contextType, $defaultContentType);
-                $headersSent = true;
+                            return 0;
+                        }
+                        $verified = true;
+                        $transfer->earlyVerified = true;
+                        if (($upInfo['content-type'] ?? null) !== $early['type'] && $transfer->metaCache && $transfer->metaKey) {
+                            $transfer->metaCache->invalidate($transfer->metaKey); // bytes are right; stop trusting the type
+                        }
+                    }
+                    $remaining = $early['length'] - $bytes;
+                    $out = strlen($chunk) > $remaining ? substr($chunk, 0, max(0, $remaining)) : $chunk;
+                    if ($out !== '') {
+                        if ($bytes === 0) {
+                            GateTrace::ev('first_body_byte', $trace);
+                        }
+                        echo $out;
+                        flush();
+                        $bytes += strlen($out);
+                    }
+                    $lastDataAt = microtime(true);
+                    $this->injectWriteFault($transfer, $bytes);
+                    if (connection_aborted()) {
+                        $stopped = 'client_aborted';
 
-                // HEAD: headers are all the player wants; stop before any body is relayed.
-                if ($isHeadRequest) {
-                    $stopped = 'head_done';
+                        return 0;
+                    }
+                    if (strlen($out) < strlen($chunk)) {
+                        $stopped = 'budget_complete'; // never relay more than the promised Content-Length
+
+                        return 0;
+                    }
+
+                    return strlen($chunk);
+                }
+
+                // Upstream error body: discard it (never forward provider HTML/JSON into a video player).
+                if ($finalHttpCode >= 400) {
+                    return strlen($chunk);
+                }
+
+                if (! $headersSent) {
+                    if ($transfer && $transfer->learnMetadata && in_array($finalHttpCode, [200, 206], true)) {
+                        $learned = $transfer->metaCache->learn($transfer->metaKey, $finalHttpCode, $upInfo);
+                        GateTrace::ev('metadata_'.$learned, $trace);
+                    }
+                    $this->emitStreamHeaders($finalHttpCode, $collectedHeaders, $rangeHeader, $isHeadRequest, $contextType, $defaultContentType);
+                    $headersSent = true;
+                    GateTrace::ev('headers_sent', $trace + ['status' => http_response_code(), 'source' => 'upstream']);
+
+                    // HEAD: headers are all the player wants; stop before any body is relayed.
+                    if ($isHeadRequest) {
+                        $stopped = 'head_done';
+
+                        return 0;
+                    }
+                }
+
+                if ($bytes === 0) {
+                    GateTrace::ev('first_body_byte', $trace);
+                }
+                echo $chunk;
+                flush();
+                $bytes += strlen($chunk);
+                $lastDataAt = microtime(true);
+                $this->injectWriteFault($transfer, $bytes);
+
+                if (connection_aborted()) {
+                    $stopped = 'client_aborted';
 
                     return 0;
                 }
-            }
 
-            echo $chunk;
-            flush();
-            $bytes += strlen($chunk);
-
-            if (connection_aborted()) {
-                $stopped = 'client_aborted';
+                return strlen($chunk);
+            } catch (\Throwable $e) {
+                // Nothing may escape a cURL callback: an escaping exception could keep the handle alive.
+                $stopped = 'callback_exception';
+                if ($transfer) {
+                    $transfer->callbackError = get_class($e);
+                }
 
                 return 0;
             }
-
-            return strlen($chunk);
         });
 
+        // Runs even when no data flows: stops a superseded or silent transfer.
+        curl_setopt($ch, CURLOPT_NOPROGRESS, false);
+        curl_setopt($ch, CURLOPT_XFERINFOFUNCTION, function ($ch, $dlTotal, $dlNow, $ulTotal, $ulNow) use (&$stopped, &$lastDataAt, &$lastSupersedeCheck, $supersedeEvery, $nodataSeconds, $transfer) {
+            try {
+                $now = microtime(true);
+                if ($transfer && ($now - $lastSupersedeCheck) >= $supersedeEvery) {
+                    $lastSupersedeCheck = $now;
+                    if ($transfer->isSuperseded()) {
+                        $stopped ??= 'superseded';
+
+                        return 1;
+                    }
+                }
+                if ($nodataSeconds > 0 && ($now - $lastDataAt) >= $nodataSeconds) {
+                    $stopped ??= 'stalled';
+
+                    return 1;
+                }
+
+                return 0;
+            } catch (\Throwable $e) {
+                $stopped ??= 'callback_exception';
+
+                return 1;
+            }
+        });
+
+        GateTrace::ev('upstream_connect_start', $trace);
         try {
             curl_exec($ch);
             $curlErrno = curl_errno($ch);
@@ -1331,12 +1785,31 @@ class XtreamCodeController extends Controller
             curl_close($ch);
             unset($ch);
         }
+        GateTrace::ev('upstream_handle_destroyed', $trace + [
+            'handle_alive' => $transfer ? $transfer->handleAlive() : null,
+            'stopped' => $stopped,
+            'http_code' => $finalHttpCode,
+            'curl_errno' => $curlErrno,
+            'bytes' => $bytes,
+        ]);
+        if ($stopped === 'client_aborted') {
+            GateTrace::ev('client_disconnect_detected', $trace);
+        }
 
-        // Upstream answered successfully but with no body (e.g. empty file or HEAD-style reply).
-        if (! $headersSent && $stopped === null && $curlErrno === 0 && $finalHttpCode >= 200 && $finalHttpCode < 400) {
+        if ($early) {
+            if (! $verified && $stopped === null) {
+                $stopped = in_array($finalHttpCode, self::STREAM_RETRYABLE_STATUSES, true) ? 'early_upstream_retryable' : 'upstream_mismatch';
+            }
+            $headersSent = true;
+        } elseif (! $headersSent && $stopped === null && $curlErrno === 0 && $finalHttpCode >= 200 && $finalHttpCode < 400) {
+            // Upstream answered successfully but with no body (e.g. empty file or HEAD-style reply).
+            if ($transfer && $transfer->learnMetadata && in_array($finalHttpCode, [200, 206], true)) {
+                $transfer->metaCache->learn($transfer->metaKey, $finalHttpCode, $upInfo);
+            }
             $this->emitStreamHeaders($finalHttpCode, $collectedHeaders, $rangeHeader, $isHeadRequest, $contextType, $defaultContentType);
             $headersSent = true;
         }
+        GateTrace::ev('relay_result', $trace + ['stopped' => $stopped, 'http_code' => $finalHttpCode, 'bytes' => $bytes]);
 
         return [
             'headers_sent' => $headersSent,
@@ -1345,6 +1818,28 @@ class XtreamCodeController extends Controller
             'stopped' => $stopped,
             'bytes' => $bytes,
         ];
+    }
+
+    /**
+     * Test-only faults (see GateTrace::fault), after the first 256 KiB of body.
+     */
+    /** TEST ONLY: see the leak_handle_reference fault. Always empty unless test faults are enabled. */
+    private static array $testLeakedHandles = [];
+
+    private function injectWriteFault(?StreamTransfer $transfer, int $bytes): void
+    {
+        if (! $transfer || $transfer->fault === null || $bytes < 262144) {
+            return;
+        }
+        if ($transfer->fault === 'exception_in_write') {
+            throw new \RuntimeException('injected test fault');
+        }
+        if ($transfer->fault === 'fatal_in_write') {
+            $transfer->fault = null;
+            @ini_set('memory_limit', '64M');
+            $waste = str_repeat('x', 512 * 1024 * 1024); // E_ERROR: allowed memory size exhausted (uncatchable)
+            echo strlen($waste);
+        }
     }
 
     /**
@@ -1394,6 +1889,11 @@ class XtreamCodeController extends Controller
             header("Content-Type: {$defaultContentType}", true);
         }
 
+        $this->sendCommonStreamHeaders();
+    }
+
+    private function sendCommonStreamHeaders(): void
+    {
         header('Access-Control-Allow-Origin: *', true);
         header('Access-Control-Allow-Headers: Range, Origin, Content-Type, Accept', true);
         header('Cache-Control: no-cache, no-store, must-revalidate', true);
@@ -1413,6 +1913,10 @@ class XtreamCodeController extends Controller
 
         if ($result['stopped'] === 'yielded') {
             [$status, $message] = [409, 'Stream replaced by a newer stream on this line (connection limit reached).'];
+        } elseif ($result['stopped'] === 'superseded') {
+            [$status, $message] = [409, 'Stream replaced by a newer request from this player.'];
+        } elseif (in_array($result['stopped'], ['stalled', 'callback_exception'], true)) {
+            [$status, $message] = [502, 'Stream provider error.'];
         } elseif ($code === 0 || $result['curl_errno'] !== 0 && $code < 400) {
             [$status, $message] = ($result['curl_errno'] === CURLE_OPERATION_TIMEDOUT)
                 ? [504, 'Stream provider timed out.']
@@ -1655,7 +2159,7 @@ class XtreamCodeController extends Controller
 
         $contentType = (strtolower($ext) === 'm3u8') ? 'application/x-mpegURL' : 'video/mp2t';
 
-        return $this->proxyStream($targetUrl, $contentType, $request, (string) $stream_id, 'live', $subscriber);
+        return $this->proxyStream($targetUrl, $contentType, $request, (string) $stream_id, 'live', $subscriber, 1, 'live');
     }
 
     /**
@@ -1692,7 +2196,7 @@ class XtreamCodeController extends Controller
 
         $contentType = (strtolower($cleanExt) === 'mkv') ? 'video/x-matroska' : 'video/mp4';
 
-        return $this->proxyStream($targetUrl, $contentType, $request, (string) $stream_id, 'movie', $subscriber);
+        return $this->proxyStream($targetUrl, $contentType, $request, (string) $stream_id, 'movie', $subscriber, 1, 'movie');
     }
 
     /**
@@ -1728,7 +2232,7 @@ class XtreamCodeController extends Controller
 
         $contentType = (strtolower($ext) === 'mkv') ? 'video/x-matroska' : 'video/mp4';
 
-        return $this->proxyStream($targetUrl, $contentType, $request, (string) $stream_id, 'movie', $subscriber);
+        return $this->proxyStream($targetUrl, $contentType, $request, (string) $stream_id, 'movie', $subscriber, 1, 'series');
     }
 
     /**
@@ -1758,7 +2262,7 @@ class XtreamCodeController extends Controller
 
         $contentType = (strtolower($cleanExt) === 'm3u8') ? 'application/x-mpegURL' : 'video/mp2t';
 
-        return $this->proxyStream($targetUrl, $contentType, $request, (string) $stream_id, 'movie');
+        return $this->proxyStream($targetUrl, $contentType, $request, (string) $stream_id, 'movie', $subscriber, 1, 'timeshift');
     }
 
     /**
@@ -1797,7 +2301,7 @@ class XtreamCodeController extends Controller
             ]);
         }
 
-        return $this->proxyStream($targetUrl, 'video/mp2t', $request);
+        return $this->proxyStream($targetUrl, 'video/mp2t', $request, $stream_id !== null ? (string) $stream_id : null, null, $subscriber, 1, 'timeshift');
     }
 
     /**
